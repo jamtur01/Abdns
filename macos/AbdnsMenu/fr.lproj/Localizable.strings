@@ -1,0 +1,14 @@
+"Checking DNS" = "Vérification du DNS";
+"Encrypted DNS" = "DNS chiffré";
+"Plaintext DNS" = "DNS en clair";
+"Encrypted resolver unavailable" = "Résolveur chiffré indisponible";
+"Active interface uses other DNS" = "L’interface active utilise un autre DNS";
+"System DNS is unmanaged" = "DNS système non géré";
+"Active interface coverage unknown" = "Couverture de l’interface active inconnue";
+"Abdns status unavailable" = "État d’Abdns indisponible";
+"Refresh Now" = "Actualiser";
+"Quit Abdns Menu" = "Quitter le menu Abdns";
+"Network: %@ (%@)" = "Réseau : %@ (%@)";
+"Resolver: %@" = "Résolveur : %@";
+"Portal time remaining: %lld min" = "Temps restant pour le portail : %lld min";
+"Local blocklist: %lld rules" = "Liste de blocage locale : %lld règles";
