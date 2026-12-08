@@ -4,6 +4,9 @@
 
 use std::net::{IpAddr, SocketAddr, SocketAddrV6};
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod dns_journal;
+
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
@@ -19,6 +22,22 @@ mod other;
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub use other::*;
 
+#[cfg(target_os = "macos")]
+mod network_watch;
+#[cfg(target_os = "macos")]
+pub use network_watch::NetworkWatch;
+
+#[cfg(not(target_os = "macos"))]
+#[derive(Default)]
+pub struct NetworkWatch {}
+
+#[cfg(not(target_os = "macos"))]
+impl NetworkWatch {
+    pub fn changed(&mut self) -> bool {
+        false
+    }
+}
+
 /// Réseau par lequel sort le poste.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Network {
@@ -28,7 +47,7 @@ pub struct Network {
     pub dns: Vec<IpAddr>,
     pub scope_id: u32,
     /// Domaine local annoncé par le réseau (DHCP), s'il y en a un.
-    pub domain: Option<String>,
+    pub domains: Vec<String>,
     /// Nom montré à l'utilisateur (« Wi-Fi »), sans adresse.
     pub label: String,
 }

@@ -20,7 +20,7 @@ pub fn admin_gid() -> Option<u32> {
     })
 }
 
-pub fn network() -> Option<Network> {
+pub fn network(_config: &Config) -> Option<Network> {
     None
 }
 

@@ -1,6 +1,5 @@
 //! macOS : outils du système uniquement (route, ipconfig, networksetup, osascript, launchctl).
 
-use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -9,6 +8,7 @@ use std::sync::Mutex;
 use anyhow::{Context, Result, ensure};
 
 use super::Network;
+use super::dns_journal::DnsJournal;
 use crate::config::Config;
 use crate::logbook;
 
@@ -16,7 +16,8 @@ const LABEL: &str = "com.abnd.abdns";
 const PLIST: &str = "/Library/LaunchDaemons/com.abnd.abdns.plist";
 const NEWSYSLOG: &str = "/etc/newsyslog.d/abdns.conf";
 const LOG_DIR: &str = "/var/log/abdns";
-static TOUCHED: Mutex<BTreeMap<String, Vec<String>>> = Mutex::new(BTreeMap::new());
+const DNS_JOURNAL: &str = "/var/db/abdns/system-dns.json";
+static DNS_WRITE: Mutex<()> = Mutex::new(());
 
 fn output(program: &str, args: &[&str]) -> Option<String> {
     let out = Command::new(program).args(args).env("LC_ALL", "C").stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
@@ -58,7 +59,7 @@ pub fn admin_gid() -> Option<u32> {
     Some(80)
 }
 
-pub fn network() -> Option<Network> {
+pub fn network(_config: &Config) -> Option<Network> {
     let route = output("/sbin/route", &["-n", "get", "default"])?;
     let interface = field(&route, "interface")?.to_owned();
     let gateway = field(&route, "gateway").unwrap_or("-").to_owned();
@@ -66,7 +67,7 @@ pub fn network() -> Option<Network> {
     let packet = output("/usr/sbin/ipconfig", &["getpacket", &interface]).unwrap_or_default();
     let ports = output("/usr/sbin/networksetup", &["-listallhardwareports"]).unwrap_or_default();
     let label = hardware_port(&ports, &interface).unwrap_or(&interface).to_owned();
-    Some(Network { dns: dhcp_dns(&packet), scope_id: 0, domain: dhcp_domain(&packet), label, interface, gateway })
+    Some(Network { dns: dhcp_dns(&packet), scope_id: 0, domains: dhcp_domain(&packet).into_iter().collect(), label, interface, gateway })
 }
 
 /// Nom du port matériel d'une interface : « Hardware Port: Wi-Fi » suivi de « Device: en0 ».
@@ -115,14 +116,16 @@ fn write_dns(service: &str, servers: &[String]) -> bool {
 
 /// Rétablit les réglages manuels précédents des services que le relais cesse de gérer.
 pub fn set_system_dns(config: &Config, relay: bool) -> Result<()> {
-    let mut touched = TOUCHED.lock().map_err(|_| anyhow::anyhow!("network service list lock"))?;
-    if !relay && touched.is_empty() {
+    let _write = DNS_WRITE.try_lock().map_err(|_| anyhow::anyhow!("system DNS is already being updated"))?;
+    let mut journal = DnsJournal::<Vec<String>>::load(Path::new(DNS_JOURNAL))?;
+    if !relay && journal.entries.is_empty() {
         return Ok(());
     }
     let known = output("/usr/sbin/networksetup", &["-listallnetworkservices"]).context("networksetup")?;
     let is_known = |service: &str| known.lines().any(|l| l.trim_start_matches('*') == service);
     let mut failures = Vec::new();
-    touched.retain(|service, previous| {
+    let before = journal.entries.len();
+    journal.entries.retain(|service, previous| {
         if relay && config.network_services.contains(service) {
             return true;
         }
@@ -132,11 +135,14 @@ pub fn set_system_dns(config: &Config, relay: bool) -> Result<()> {
         failures.push(service.clone());
         true
     });
+    if journal.entries.len() != before {
+        journal.save()?;
+    }
     if relay {
         let mut ips: Vec<_> = config.listen.iter().map(|a| a.ip().to_string()).collect();
         ips.dedup();
         for service in config.network_services.iter().filter(|s| is_known(s)) {
-            if let Err(error) = take_over_dns(service, &ips, &mut touched) {
+            if let Err(error) = take_over_dns(service, &ips, &mut journal) {
                 failures.push(format!("{error:#}"));
             }
         }
@@ -145,12 +151,18 @@ pub fn set_system_dns(config: &Config, relay: bool) -> Result<()> {
     Ok(())
 }
 
-fn take_over_dns(service: &str, ips: &[String], touched: &mut BTreeMap<String, Vec<String>>) -> Result<()> {
+fn take_over_dns(service: &str, ips: &[String], journal: &mut DnsJournal<Vec<String>>) -> Result<()> {
     let current = manual_dns(service)?;
     if current == ips {
         return Ok(());
     }
-    touched.entry(service.to_owned()).or_insert_with(|| current.clone());
+    if !journal.entries.contains_key(service) {
+        journal.entries.insert(service.to_owned(), current.clone());
+        if let Err(error) = journal.save() {
+            journal.entries.remove(service);
+            return Err(error);
+        }
+    }
     if write_dns(service, ips) {
         return Ok(());
     }

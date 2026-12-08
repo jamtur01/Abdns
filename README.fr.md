@@ -38,7 +38,7 @@ applications ──► abdns (127.0.0.1:53) ──DoH──► serveur 1 (votre 
 | Nom du réseau local (`nas.lan`, `imprimante.local`, `box.home.arpa`, domaine DHCP, recherche inverse d'une adresse privée comme 192.168.x.x) | Envoyé au DNS du réseau s'il est connu. Sinon, la requête échoue localement. Ces noms sont exclus des rapports |
 | Échec DNSSEC (SERVFAIL de votre résolveur) | Reste une erreur : jamais une raison de passer en clair |
 | Le fichier de configuration change | Vérifié environ toutes les 5 s. Un fichier invalide est signalé et l'ancienne configuration reste en service |
-| abdns s'arrête normalement | Le service rétablit les réglages qu'il a modifiés et signale les erreurs de restauration |
+| abdns s'arrête normalement | Le service rétablit les réglages qu'il a modifiés et signale les erreurs. Les réglages sauvegardés survivent à un redémarrage du service |
 
 ### Les portails captifs, pas à pas
 
