@@ -41,7 +41,7 @@ uninstall: ## Arrête et retire le service, remet le DNS du réseau (sudo)
 menu: release ## Construit le compagnon de barre des menus (macOS, XcodeGen)
 	xcodegen generate --spec macos/project.yml
 	@# Xcode invokes the metadata extractor even for this app without App Intents. Ignore only that exact diagnostic.
-	@bash -o pipefail -c 'xcodebuild -project macos/AbdnsMenu.xcodeproj -scheme AbdnsMenu -configuration Release -derivedDataPath target/menu build 2>&1 | sed "/warning: Metadata extraction skipped, no AppIntents.framework dependency found$$/d"'
+	@bash -o pipefail -c 'xcodebuild -project macos/AbdnsMenu.xcodeproj -scheme AbdnsMenu -destination "platform=macOS,arch=$$(uname -m)" -configuration Release -derivedDataPath target/menu build 2>&1 | sed "/warning: Metadata extraction skipped, no AppIntents.framework dependency found$$/d"'
 	install -m 755 target/release/abdns target/menu/Build/Products/Release/AbdnsMenu.app/Contents/MacOS/abdns
 	codesign --force --sign - target/menu/Build/Products/Release/AbdnsMenu.app
 
