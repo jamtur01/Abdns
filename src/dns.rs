@@ -32,7 +32,7 @@ fn skip_name(msg: &[u8], mut pos: usize) -> Option<usize> {
 /// Nom de la première question, en minuscules ; tout caractère inattendu devient « ? »
 /// (le nom finit dans une notification).
 pub fn question(msg: &[u8]) -> Option<String> {
-    if u16::from_be_bytes([*msg.get(4)?, *msg.get(5)?]) == 0 {
+    if count(msg, 4) != 1 {
         return None;
     }
     let mut pos = HEADER;
@@ -57,6 +57,7 @@ pub fn question(msg: &[u8]) -> Option<String> {
         );
         pos += 1 + len;
     }
+    msg.get(pos + 1..pos + 5)?;
     Some(if labels.is_empty() { ".".to_owned() } else { labels.join(".") })
 }
 
@@ -178,7 +179,7 @@ fn records(msg: &[u8]) -> Option<Vec<Record>> {
         pos = skip_name(msg, pos)? + 4;
     }
     let total = usize::from(count(msg, 6)) + usize::from(count(msg, 8)) + usize::from(count(msg, 10));
-    let mut found = Vec::with_capacity(total);
+    let mut found = Vec::new();
     for _ in 0..total {
         let p = skip_name(msg, pos)?;
         let fixed = msg.get(p..p + 10)?;
@@ -198,6 +199,29 @@ fn records(msg: &[u8]) -> Option<Vec<Record>> {
 
 fn ttl(msg: &[u8], at: usize) -> u32 {
     u32::from_be_bytes([msg[at], msg[at + 1], msg[at + 2], msg[at + 3]])
+}
+
+/// Réponse DNS à la même question, avec les mêmes identifiant et opcode.
+pub(crate) fn valid_response(query: &[u8], reply: &[u8], expected_id: u16) -> bool {
+    if query.len() < HEADER
+        || id(reply) != Some(expected_id)
+        || !reply.get(2).is_some_and(|flags| flags & 0x80 != 0 && (query[2] & 0x78) == (flags & 0x78))
+    {
+        return false;
+    }
+    if reply.len() == HEADER && reply[4..].iter().all(|&b| b == 0) {
+        return rcode(reply) == Some(SERVFAIL);
+    }
+    let Some((q, r)) = question_wire(query).zip(question_wire(reply)) else { return false };
+    q.0.eq_ignore_ascii_case(r.0) && q.1 == r.1 && records(reply).is_some()
+}
+
+fn question_wire(msg: &[u8]) -> Option<(&[u8], &[u8])> {
+    if count(msg, 4) != 1 {
+        return None;
+    }
+    let end = skip_name(msg, HEADER)?;
+    Some((msg.get(HEADER..end)?, msg.get(end..end + 4)?))
 }
 
 /// Clé de cache : question en minuscules, type, classe, bits DO (EDNS) et CD.
@@ -263,6 +287,24 @@ mod tests {
         r.extend_from_slice(&ttl.to_be_bytes());
         r.extend_from_slice(&[0, 4, 93, 184, 216, 34]);
         r
+    }
+
+    #[test]
+    fn validates_dns_response_against_the_question() {
+        let query = query(12, "example.com", 1);
+        let reply = answer(60);
+        assert!(valid_response(&query, &reply, 9));
+        assert!(!valid_response(&query, &reply, 12));
+        assert!(!valid_response(&query, &reply[..reply.len() - 1], 9));
+        let mut different_type = reply;
+        let end = skip_name(&different_type, HEADER).unwrap();
+        different_type[end + 1] = 28;
+        assert!(!valid_response(&query, &different_type, 9));
+        assert!(!valid_response(&query, &query, 12));
+        let mut failure = servfail(&query).unwrap();
+        failure.truncate(HEADER);
+        failure[4..].fill(0);
+        assert!(valid_response(&query, &failure, 12));
     }
 
     fn with_opt(mut q: Vec<u8>, size: u16, dnssec_ok: bool) -> Vec<u8> {

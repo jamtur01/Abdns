@@ -92,30 +92,50 @@ fn answers(server: SocketAddr, timeout: Duration) -> bool {
     exchange(server, &query, false, timeout).is_ok_and(|r| matches!(dns::rcode(&r), Some(0 | dns::NXDOMAIN)))
 }
 
-fn sockets(dns: &[IpAddr]) -> Vec<SocketAddr> {
-    dns.iter().map(|&ip| SocketAddr::new(ip, 53)).collect()
-}
-
-/// Portail captif : la page d'essai d'Apple, demandée par le DNS du réseau, ne répond pas
-/// « Success ». Sans réponse du tout, on ne conclut rien.
-fn portal(dns: &[IpAddr]) -> bool {
+/// Sans réponse HTTP exploitable, on ne conclut rien.
+fn portal(dns: &[SocketAddr]) -> Option<String> {
     let query = dns::query(0x7074, "captive.apple.com", 1);
-    let Some(ip) = sockets(dns)
-        .into_iter()
-        .find_map(|s| exchange(s, &query, false, Duration::from_secs(2)).ok())
-        .and_then(|r| dns::ipv4_answers(&r).first().copied())
-    else {
-        return false;
-    };
+    let ip = dns.iter().copied().find_map(|s| {
+        let reply = exchange(s, &query, false, Duration::from_secs(2)).ok()?;
+        dns::ipv4_answers(&reply).first().copied()
+    })?;
     let fetch = || -> std::io::Result<String> {
         let mut stream = TcpStream::connect_timeout(&SocketAddr::new(IpAddr::V4(ip), 80), Duration::from_secs(3))?;
-        stream.set_read_timeout(Some(Duration::from_secs(4)))?;
+        let timeout = Some(Duration::from_secs(4));
+        stream.set_read_timeout(timeout)?;
+        stream.set_write_timeout(timeout)?;
         stream.write_all(b"GET /hotspot-detect.html HTTP/1.0\r\nHost: captive.apple.com\r\nUser-Agent: CaptiveNetworkSupport\r\n\r\n")?;
-        let mut body = Vec::new();
-        stream.take(65_536).read_to_end(&mut body)?;
-        Ok(String::from_utf8_lossy(&body).into_owned())
+        let mut response = Vec::new();
+        stream.take(65_536).read_to_end(&mut response)?;
+        Ok(String::from_utf8_lossy(&response).into_owned())
     };
-    fetch().is_ok_and(|page| !page.contains("Success"))
+    portal_destination(&fetch().ok()?)
+}
+
+fn portal_destination(response: &str) -> Option<String> {
+    let (headers, body) = response.split_once("\r\n\r\n")?;
+    let mut lines = headers.lines();
+    let mut status = lines.next()?.split_whitespace();
+    if !status.next()?.starts_with("HTTP/1.") {
+        return None;
+    }
+    match status.next()?.parse::<u16>().ok()? {
+        200 if body.trim().eq_ignore_ascii_case("Success")
+            || body.trim().eq_ignore_ascii_case("<HTML><HEAD><TITLE>Success</TITLE></HEAD><BODY>Success</BODY></HTML>") =>
+        {
+            None
+        }
+        200 | 511 => Some(PORTAL_PROBE.to_owned()),
+        301 | 302 | 303 | 307 | 308 => {
+            let location = lines.find_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                key.eq_ignore_ascii_case("location").then_some(value.trim())
+            })?;
+            let url = reqwest::Url::parse(PORTAL_PROBE).ok()?.join(location).ok()?;
+            (matches!(url.scheme(), "http" | "https") && url.username().is_empty() && url.password().is_none()).then(|| url.to_string())
+        }
+        _ => None,
+    }
 }
 
 /// Noms pas encore signalés, ordre d'arrivée gardé ; `reported` retient les signalés.
@@ -219,8 +239,8 @@ impl Guard {
         self.network.as_ref().map_or_else(|| self.text.unknown_network(), |n| n.label.clone())
     }
 
-    fn network_dns(&self) -> Vec<IpAddr> {
-        self.network.as_ref().map(|n| n.dns.clone()).unwrap_or_default()
+    fn network_dns(&self) -> Vec<SocketAddr> {
+        self.network.as_ref().map(Network::dns_servers).unwrap_or_default()
     }
 
     fn force(&self) -> Force {
@@ -228,8 +248,8 @@ impl Guard {
     }
 
     fn set_local_mode(&self, local: bool) {
-        if let Ok(mut mode) = self.shared.local_mode.write() {
-            *mode = local;
+        if let Ok(mut mode) = self.shared.lan.write() {
+            mode.local_mode = local;
         }
     }
 
@@ -256,7 +276,6 @@ impl Guard {
         }
         self.report_clear(now);
         self.local = false;
-        self.portal_opened = None;
         let minutes = now.saturating_sub(self.local_since).div_ceil(60);
         let body = self.text.restored_body(minutes, self.clear_total);
         self.notify(now, &self.text.restored_title(), &body);
@@ -265,11 +284,18 @@ impl Guard {
     /// Domaines partis en clair depuis le dernier relevé : tous au journal, les nouveaux en
     /// notification.
     fn report_clear(&mut self, now: u64) {
-        let names = self.shared.clear.lock().map(|mut c| std::mem::take(&mut *c)).unwrap_or_default();
+        let (names, omitted) = self
+            .shared
+            .clear
+            .lock()
+            .map(|mut clear| (std::mem::take(&mut clear.names), std::mem::take(&mut clear.omitted)))
+            .unwrap_or_default();
+        if omitted > 0 {
+            logbook::log(&format!("{omitted} clear DNS transmissions omitted from the notification summary; see the clear log"));
+        }
         if names.is_empty() {
             return;
         }
-        logbook::clear_names(&self.config.clear_log, &self.network_label().replace(' ', "_"), &names);
         let fresh = new_names(&names, &mut self.reported);
         self.clear_total += fresh.len();
         if !fresh.is_empty() {
@@ -304,38 +330,24 @@ impl Guard {
 
     fn check(&mut self, now: u64) {
         let force = self.force();
+        let network_dns = self.network_dns();
+        if force == Force::Encrypted || network_dns.is_empty() || (force == Force::Auto && !self.config.local_fallback) {
+            self.go_encrypted(now);
+        }
+
         let resolver = self.shared.resolver();
-        let answering = resolver.probe(&probe_name());
+        let (reachable, answering) = resolver.probe(&probe_name());
         self.follow_servers(now, answering, &resolver);
-        let has_network_dns = !self.network_dns().is_empty();
         match force {
-            Force::Encrypted => self.go_encrypted(now),
-            Force::Local if has_network_dns => self.go_local(now, &self.text.forced_local()),
+            Force::Encrypted => {}
+            Force::Local if !network_dns.is_empty() => self.go_local(now, &self.text.forced_local()),
             Force::Local => logbook::log("local mode forced, but the network announces no DNS"),
-            Force::Auto if answering.is_some() => {
+            Force::Auto if reachable => {
                 self.failures = 0;
                 self.local_disabled_notified = false;
                 self.go_encrypted(now);
             }
-            Force::Auto => {
-                self.failures += 1;
-                if !self.local {
-                    logbook::log(&format!("encrypted DNS silent ({} in a row) on {}", self.failures, self.network_label()));
-                }
-                if self.failures >= FAILURES_BEFORE_LOCAL && !self.local {
-                    if !self.config.local_fallback {
-                        if !self.local_disabled_notified {
-                            self.local_disabled_notified = true;
-                            let body = self.text.local_disabled_body(&self.network_label());
-                            self.notify(now, &self.text.no_encrypted(), &body);
-                        }
-                    } else if has_network_dns && sockets(&self.network_dns()).into_iter().any(|s| answers(s, Duration::from_secs(2))) {
-                        self.go_local(now, &self.text.no_encrypted());
-                    } else if has_network_dns {
-                        logbook::log("the network DNS does not answer either: staying encrypted");
-                    }
-                }
-            }
+            Force::Auto => self.check_local_fallback(now, &network_dns),
         }
         let wait = if self.local {
             LOCAL_CHECK_EVERY
@@ -346,6 +358,28 @@ impl Guard {
         };
         self.next_check = now + wait;
         self.write_state(force, answering, &resolver);
+    }
+
+    fn check_local_fallback(&mut self, now: u64, network_dns: &[SocketAddr]) {
+        self.failures = self.failures.saturating_add(1);
+        if self.local {
+            return;
+        }
+        logbook::log(&format!("encrypted DNS silent ({} in a row) on {}", self.failures, self.network_label()));
+        if self.failures < FAILURES_BEFORE_LOCAL {
+            return;
+        }
+        if !self.config.local_fallback {
+            if !self.local_disabled_notified {
+                self.local_disabled_notified = true;
+                let body = self.text.local_disabled_body(&self.network_label());
+                self.notify(now, &self.text.no_encrypted(), &body);
+            }
+        } else if network_dns.iter().copied().any(|s| answers(s, Duration::from_secs(2))) {
+            self.go_local(now, &self.text.no_encrypted());
+        } else if !network_dns.is_empty() {
+            logbook::log("the network DNS does not answer either: staying encrypted");
+        }
     }
 
     fn write_state(&self, force: Force, answering: Option<usize>, resolver: &Resolver) {
@@ -373,21 +407,30 @@ impl Guard {
     }
 
     fn update_network(&mut self, now: u64) {
-        let current = platform::network();
-        if current.as_ref().map(Network::key) != self.network.as_ref().map(Network::key) {
-            let description = current.as_ref().map_or_else(|| "none".to_owned(), |n| format!("{} {} (DNS {:?})", n.label, n.key(), n.dns));
-            logbook::log(&format!("network: {description}"));
-            self.failures = 0;
-            self.next_check = now;
+        self.set_network(platform::network(), now);
+    }
+
+    fn set_network(&mut self, current: Option<Network>, now: u64) {
+        if current == self.network {
+            return;
         }
-        if current != self.network {
-            let lan = current.as_ref().map(|n| Lan { servers: sockets(&n.dns), domain: n.domain.clone() }).unwrap_or_default();
-            if let Ok(mut shared) = self.shared.lan.write() {
-                *shared = lan;
-            }
-            if self.local {
-                self.next_check = now;
-            }
+        self.go_encrypted(now);
+        self.failures = 0;
+        self.next_check = now;
+        self.portal_opened = None;
+        let description = current.as_ref().map_or_else(|| "none".to_owned(), |n| format!("{} {} (DNS {:?})", n.label, n.key(), n.dns));
+        logbook::log(&format!("network: {description}"));
+        let lan = current
+            .as_ref()
+            .map(|n| Lan {
+                servers: n.dns_servers(),
+                domain: n.domain.clone(),
+                label: n.label.split_whitespace().collect::<Vec<_>>().join("_"),
+                ..Lan::default()
+            })
+            .unwrap_or_default();
+        if let Ok(mut shared) = self.shared.lan.write() {
+            *shared = lan;
         }
         self.network = current;
     }
@@ -395,7 +438,6 @@ impl Guard {
     /// Le réglage du DNS du poste peut être défait par un autre service : il est refait.
     fn keep_system_dns(&self) {
         if self.system
-            && !self.network_dns().is_empty()
             && let Err(error) = platform::keep_system_dns(&self.config)
         {
             logbook::log(&format!("{error:#}"));
@@ -403,52 +445,63 @@ impl Guard {
     }
 
     /// Fichier de configuration modifié : relu ; s'il est valide, appliqué sans redémarrer.
-    fn reload(&mut self, now: u64) {
+    fn reload(&mut self, now: u64, forced: bool) {
         let current = stamp(&self.config_path);
-        if current == self.config_stamp {
+        if !forced && current == self.config_stamp {
             return;
         }
         self.config_stamp = current;
-        let applied = Config::read(&self.config_path).and_then(|new| Ok((Resolver::new(&new)?, new)));
-        match applied {
-            Ok((_, new)) if new == *self.config => {}
-            Ok((resolver, new)) => {
-                if new.listen != self.config.listen {
-                    logbook::log("listen changed: restart abdns to apply it");
-                }
-                let services_changed = new.network_services != self.config.network_services;
-                if let Ok(mut shared) = self.shared.resolver.write() {
-                    *shared = Arc::new(resolver);
-                }
-                self.text = Text(new.language);
-                self.config = Arc::new(new);
-                if self.system
-                    && services_changed
-                    && let Err(error) = platform::set_system_dns(&self.config, true)
-                {
-                    logbook::log(&format!("{error:#}"));
-                }
-                self.fallback_since = None;
-                self.fallback_notified = false;
-                self.next_check = now;
-                let names: Vec<&str> = self.config.server.iter().map(|s| s.name.as_str()).collect();
-                logbook::log(&format!("configuration reloaded; servers: {}", names.join(", ")));
-                let body = self.text.reloaded_body(&names.join(" → "));
-                self.notify(now, &self.text.reloaded_title(), &body);
-            }
-            Err(error) => {
-                logbook::log(&format!("configuration ignored: {error:#}"));
-                let first_line = format!("{error:#}").lines().next().unwrap_or_default().to_owned();
-                let body = self.text.invalid_config_body(&first_line);
-                self.notify(now, &self.text.invalid_config_title(), &body);
-            }
+        let next = Config::read(&self.config_path).and_then(|next| self.apply_config(next, now));
+        if let Err(error) = next {
+            logbook::log(&format!("configuration ignored: {error:#}"));
+            let first_line = format!("{error:#}").lines().next().unwrap_or_default().to_owned();
+            let body = self.text.invalid_config_body(&first_line);
+            self.notify(now, &self.text.invalid_config_title(), &body);
         }
+    }
+
+    fn apply_config(&mut self, mut next: Config, now: u64) -> anyhow::Result<()> {
+        if next.listen != self.config.listen || next.state_dir != self.config.state_dir {
+            logbook::log("listen or state_dir changed: restart abdns to apply it");
+            next.listen.clone_from(&self.config.listen);
+            next.state_dir.clone_from(&self.config.state_dir);
+        }
+        let resolver = Arc::new(Resolver::new(&next)?);
+        if let Some(parent) = next.clear_log.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        let services_changed = next.network_services != self.config.network_services;
+        if !next.local_fallback && self.force() == Force::Auto {
+            self.go_encrypted(now);
+        }
+        if let Ok(mut shared) = self.shared.resolver.write() {
+            *shared = resolver;
+        }
+        if let Ok(mut clear) = self.shared.clear.lock() {
+            clear.path.clone_from(&next.clear_log);
+        }
+        self.text = Text(next.language);
+        self.config = Arc::new(next);
+        if self.system
+            && services_changed
+            && let Err(error) = platform::set_system_dns(&self.config, true)
+        {
+            logbook::log(&format!("{error:#}"));
+        }
+        self.fallback_since = None;
+        self.fallback_notified = false;
+        self.next_check = now;
+        let names: Vec<&str> = self.config.server.iter().map(|s| s.name.as_str()).collect();
+        logbook::log(&format!("configuration reloaded; servers: {}", names.join(", ")));
+        let body = self.text.reloaded_body(&names.join(" → "));
+        self.notify(now, &self.text.reloaded_title(), &body);
+        Ok(())
     }
 
     fn tick(&mut self, now: u64) {
         // `abdns reload` : relecture même si la date du fichier n'a pas changé.
-        if self.signals.reload.swap(false, Ordering::SeqCst) {
-            self.config_stamp = None;
+        let reload = self.signals.reload.swap(false, Ordering::SeqCst);
+        if reload {
             self.next_network = now;
         }
         if self.signals.check.swap(false, Ordering::SeqCst) {
@@ -457,7 +510,7 @@ impl Guard {
         if now >= self.next_network {
             self.next_network = now + NETWORK_EVERY;
             self.update_network(now);
-            self.reload(now);
+            self.reload(now, reload);
             self.keep_system_dns();
         }
         if now >= self.next_check {
@@ -473,10 +526,10 @@ impl Guard {
         let key = self.network.as_ref().map(Network::key);
         if now >= self.next_portal && self.portal_opened != key {
             self.next_portal = now + PORTAL_EVERY;
-            if portal(&self.network_dns()) {
+            if let Some(destination) = portal(&self.network_dns()) {
                 self.portal_opened = key;
                 self.notify(now, &self.text.portal_title(), &self.text.portal_body());
-                platform::open(PORTAL_PROBE);
+                platform::open(&destination);
             }
         }
         if now >= self.next_reminder {
@@ -498,10 +551,10 @@ impl Guard {
 }
 
 /// Attend qu'un serveur chiffré réponde (démarrage), au plus `secs` secondes.
-pub fn wait_encrypted(resolver: &Resolver, secs: u64) -> bool {
+pub fn wait_encrypted(resolver: &Resolver, secs: u64, stop: &AtomicBool) -> bool {
     let start = logbook::now();
-    while logbook::now().saturating_sub(start) < secs {
-        if resolver.probe(&probe_name()).is_some() {
+    while !stop.load(Ordering::SeqCst) && logbook::now().saturating_sub(start) < secs {
+        if resolver.probe(&probe_name()).0 {
             return true;
         }
         thread::sleep(Duration::from_secs(1));
@@ -537,6 +590,66 @@ mod tests {
         assert_eq!(Force::parse("local\n"), Some(Force::Local));
         assert_eq!(Force::parse("encrypted"), Some(Force::Encrypted));
         assert!(Force::parse("whatever").is_none());
+    }
+
+    #[test]
+    fn portal_response_distinguishes_success_and_redirects() {
+        let success = "HTTP/1.0 200 OK\r\n\r\n<HTML><HEAD><TITLE>Success</TITLE></HEAD><BODY>Success</BODY></HTML>";
+        assert!(portal_destination(success).is_none());
+        assert_eq!(portal_destination("HTTP/1.0 200 OK\r\n\r\n<p>Success after you sign in</p>").as_deref(), Some(PORTAL_PROBE),);
+        assert_eq!(
+            portal_destination("HTTP/1.0 302 Found\r\nLocation: https://login.example/sign-in\r\n\r\n").as_deref(),
+            Some("https://login.example/sign-in"),
+        );
+        assert!(portal_destination("HTTP/1.0 302 Found\r\nLocation: file:///example\r\n\r\n").is_none());
+    }
+
+    fn test_guard() -> Guard {
+        let mut config = Config::parse(include_str!("../config.example.toml")).unwrap();
+        config.clear_log = "clear.log".into();
+        config.state_dir = PathBuf::new();
+        let shared = Shared::new(Resolver::new(&config).unwrap(), config.clear_log.clone());
+        let mut guard = Guard::new(Arc::new(config), PathBuf::new(), false, shared, Arc::new(Signals::default()));
+        for _ in 0..NOTICES_PER_WINDOW {
+            assert!(guard.limiter.allow(0));
+        }
+        guard
+    }
+
+    #[test]
+    fn network_change_requires_a_fresh_auto_fallback_decision() {
+        let mut guard = test_guard();
+        let network = Network {
+            interface: "wifi".into(),
+            gateway: "192.0.2.1".into(),
+            label: "Wi-Fi".into(),
+            dns: vec!["192.0.2.1".parse().unwrap()],
+            scope_id: 0,
+            domain: None,
+        };
+        guard.set_network(Some(network.clone()), 1);
+        guard.go_local(2, "test");
+        guard.failures = 2;
+        assert!(guard.shared.lan.read().unwrap().local_mode);
+        guard.set_network(Some(Network { dns: vec!["192.0.2.2".parse().unwrap()], ..network }), 3);
+        assert!(!guard.shared.lan.read().unwrap().local_mode);
+        assert!(!guard.local);
+        assert_eq!(guard.failures, 0);
+    }
+
+    #[test]
+    fn reload_disables_auto_fallback_and_keeps_startup_paths() {
+        let mut guard = test_guard();
+        guard.go_local(1, "test");
+        let mut config = (*guard.config).clone();
+        config.local_fallback = false;
+        config.state_dir = "other-state".into();
+        config.listen = vec!["127.0.0.1:12345".parse().unwrap()];
+        guard.apply_config(config, 2).unwrap();
+        assert!(!guard.shared.lan.read().unwrap().local_mode);
+        assert!(!guard.config.local_fallback);
+        assert_eq!(guard.config.listen[0].port(), 53);
+        assert!(guard.config.state_dir.as_os_str().is_empty());
     }
 
     #[test]

@@ -4,7 +4,7 @@
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 
 use crate::i18n::Lang;
@@ -72,19 +72,19 @@ fn default_network_services() -> Vec<String> {
     vec!["Wi-Fi".to_owned()]
 }
 
-/// Hôte d'une adresse `https://hôte[:port]/chemin`, crochets IPv6 retirés.
-pub fn host(url: &str) -> Option<&str> {
-    let rest = url.strip_prefix("https://")?;
-    let authority = rest.split('/').next().unwrap_or(rest);
-    Some(match authority.strip_prefix('[') {
-        Some(v6) => v6.split(']').next().unwrap_or(v6),
-        None => authority.split(':').next().unwrap_or(authority),
-    })
-}
-
 impl Server {
-    pub fn host_is_ip(&self) -> bool {
-        host(&self.url).is_some_and(|h| h.parse::<IpAddr>().is_ok())
+    pub(crate) fn endpoint(&self) -> Result<reqwest::Url> {
+        let url = reqwest::Url::parse(&self.url).with_context(|| format!("{}: invalid DoH URL", self.name))?;
+        ensure!(
+            url.scheme() == "https"
+                && url.host().is_some()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.fragment().is_none(),
+            "{}: expected an https:// URL without credentials or fragment",
+            self.name
+        );
+        Ok(url)
     }
 
     /// Jeton du serveur, s'il en a un : ne jamais l'écrire dans un journal.
@@ -116,14 +116,14 @@ impl Config {
         ensure!(!config.listen.is_empty(), "listen: at least one address is required");
         ensure!(!config.server.is_empty(), "at least one [[server]] is required");
         for server in &config.server {
-            let Some(_) = host(&server.url) else { bail!("{}: url must start with https://", server.name) };
+            let url = server.endpoint()?;
             ensure!(
-                server.host_is_ip() || server.ip.is_some(),
+                url.domain().is_none() || server.ip.is_some(),
                 "{}: ip is required when url uses a host name (no plaintext lookup is ever made)",
                 server.name
             );
             if server.token_file.is_some() {
-                ensure!(server.url.ends_with('/'), "{}: url must end with / when token_file is set", server.name);
+                ensure!(url.query().is_none() && server.url.ends_with('/'), "{}: url must end with / when token_file is set", server.name);
             }
         }
         Ok(config)
@@ -151,7 +151,7 @@ mod tests {
         assert_eq!(config.server.len(), 2);
         assert!(config.local_fallback);
         assert_eq!(config.listen.len(), 2);
-        assert!(config.server.iter().all(Server::host_is_ip));
+        assert!(config.server.iter().all(|server| server.endpoint().unwrap().domain().is_none()));
     }
 
     #[test]
@@ -169,12 +169,5 @@ mod tests {
         assert!(Config::parse("[[server]]\nname = \"a\"\nurl = \"https://dns.example.com/q\"\nip = \"203.0.113.5\"\n").is_ok());
         assert!(Config::parse("[[server]]\nname = \"a\"\nurl = \"https://203.0.113.5/q\"\ntoken_file = \"/t\"\n").is_err());
         assert!(Config::parse("[[server]]\nname = \"a\"\nurl = \"http://203.0.113.5/\"\n").is_err());
-    }
-
-    #[test]
-    fn hosts() {
-        assert_eq!(host("https://[2a07:e340::2]/dns-query"), Some("2a07:e340::2"));
-        assert_eq!(host("https://dns.example.com:8443/q"), Some("dns.example.com"));
-        assert_eq!(host("https://1.1.1.1/dns-query"), Some("1.1.1.1"));
     }
 }
