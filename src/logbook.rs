@@ -32,12 +32,12 @@ pub fn log(message: &str) {
     eprintln!("{} {message}", date(now()));
 }
 
-pub fn clear_names(path: &Path, network: &str, names: &[String]) {
+pub fn clear_name(path: &Path, network: &str, name: &str) {
     if fs::metadata(path).is_ok_and(|m| m.len() > CLEAR_LOG_MAX) {
         fs::rename(path, path.with_extension("log.1")).ok();
     }
-    let lines = names.iter().map(|n| format!("{} {network} {n}\n", date(now()))).collect::<String>();
-    if let Err(error) = OpenOptions::new().create(true).append(true).open(path).and_then(|mut f| f.write_all(lines.as_bytes())) {
+    let line = format!("{} {network} {name}\n", date(now()));
+    if let Err(error) = OpenOptions::new().create(true).append(true).open(path).and_then(|mut f| f.write_all(line.as_bytes())) {
         log(&format!("{}: {error}", path.display()));
     }
 }

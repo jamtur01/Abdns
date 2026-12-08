@@ -27,13 +27,18 @@ fn notify_failure(config: &Config, error: &anyhow::Error) {
 
 fn run(config_path: &Path, system: bool) -> Result<()> {
     let config = Config::read(config_path)?;
+    ensure!(
+        !system || config.listen.iter().all(|addr| addr.port() == 53),
+        "system DNS requires listen on port 53; use --no-system to test other ports"
+    );
+
     std::fs::create_dir_all(&config.state_dir).with_context(|| format!("cannot create {}", config.state_dir.display()))?;
-    if let Some(parent) = config.clear_log.parent() {
-        std::fs::create_dir_all(parent).ok();
+    if let Some(parent) = config.clear_log.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).with_context(|| format!("cannot create {}", parent.display()))?;
     }
     let config = Arc::new(config);
     if system {
-        // Quoi qu'il arrive au programme, le poste garde un DNS.
+        // Le panic hook restaure les réglages que ce processus a modifiés.
         let config = config.clone();
         let default = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
@@ -41,9 +46,14 @@ fn run(config_path: &Path, system: bool) -> Result<()> {
             default(info);
         }));
     }
+    let stop = Arc::new(AtomicBool::new(false));
+    {
+        let stop = stop.clone();
+        ctrlc::set_handler(move || stop.store(true, Ordering::SeqCst)).context("cannot handle stop signals")?;
+    }
     let signals = Arc::new(control::Signals::default());
     let started = doh::Resolver::new(&config).and_then(|resolver| {
-        let shared = relay::Shared::new(resolver);
+        let shared = relay::Shared::new(resolver, config.clear_log.clone());
         relay::start(&config.listen, &shared)?;
         // Sans canal de commande, le DNS doit continuer : `abdns status` lit alors le fichier d'état.
         if let Err(error) = control::serve(config.clone(), shared.clone(), signals.clone()) {
@@ -62,26 +72,22 @@ fn run(config_path: &Path, system: bool) -> Result<()> {
         }
     };
     std::fs::remove_file(config.state_dir.join("failure-notified")).ok();
-    if !guard::wait_encrypted(&shared.resolver(), 15) {
+    if !guard::wait_encrypted(&shared.resolver(), 15, &stop) {
         logbook::log("no encrypted server answers yet: the guard will decide");
     }
-    if system && let Err(error) = platform::set_system_dns(&config, true) {
+    if system
+        && !stop.load(Ordering::SeqCst)
+        && let Err(error) = platform::set_system_dns(&config, true)
+    {
         logbook::log(&format!("{error:#}"));
         platform::notify("abdns", &format!("{error:#}"));
     }
     let servers: Vec<&str> = config.server.iter().map(|s| s.name.as_str()).collect();
     logbook::log(&format!("abdnsd {} ready on {:?}; servers: {}", env!("CARGO_PKG_VERSION"), config.listen, servers.join(", ")));
-    let stop = Arc::new(AtomicBool::new(false));
-    {
-        let stop = stop.clone();
-        ctrlc::set_handler(move || stop.store(true, Ordering::SeqCst)).context("cannot handle stop signals")?;
-    }
     guard::Guard::new(config.clone(), config_path.to_path_buf(), system, shared, signals).run(&stop);
-    if system {
-        // Arrêt voulu : le poste repasse sur le DNS du réseau.
-        platform::set_system_dns(&config, false).ok();
-    }
+    let restored = if system { platform::set_system_dns(&config, false) } else { Ok(()) };
     std::fs::remove_file(control::socket_path(&config)).ok();
+    restored.context("cannot restore system DNS")?;
     logbook::log("stopped");
     Ok(())
 }

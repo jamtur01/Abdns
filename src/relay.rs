@@ -6,6 +6,7 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
@@ -13,13 +14,13 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 
-use crate::dns;
 use crate::doh::Resolver;
+use crate::{dns, logbook};
 
 /// Requêtes ou connexions traitées en même temps ; au-delà, les nouvelles sont ignorées
 /// (le client réessaie).
 const MAX_ACTIVE: usize = 256;
-/// En attente d'affichage : au-delà, les noms ne sont plus listés (le journal les garde).
+/// Taille du lot pour les notifications. Le journal couvre aussi les noms en excès.
 const MAX_PENDING: usize = 1000;
 const NETWORK_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -28,39 +29,45 @@ const NETWORK_TIMEOUT: Duration = Duration::from_secs(2);
 pub struct Lan {
     pub servers: Vec<SocketAddr>,
     pub domain: Option<String>,
+    pub label: String,
+    pub local_mode: bool,
+}
+
+pub struct Clear {
+    pub path: PathBuf,
+    pub names: Vec<String>,
+    pub omitted: usize,
 }
 
 pub struct Shared {
     /// Remplacé à chaud quand la configuration change.
     pub resolver: RwLock<Arc<Resolver>>,
-    /// Vrai : DNS du réseau pour tout (dernier recours).
-    pub local_mode: RwLock<bool>,
     pub lan: RwLock<Lan>,
     /// Domaines demandés en clair depuis le dernier relevé.
-    pub clear: Mutex<Vec<String>>,
+    pub clear: Mutex<Clear>,
     active: AtomicUsize,
 }
 
-struct Slot<'a>(&'a AtomicUsize);
+struct Slot(Arc<Shared>);
 
-impl Drop for Slot<'_> {
+impl Drop for Slot {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        self.0.active.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
 enum Route {
     Encrypted,
-    Network(Vec<SocketAddr>),
+    Network(Lan, Option<String>),
+    Unavailable,
 }
 
 impl Shared {
-    pub fn new(resolver: Resolver) -> Arc<Self> {
+    pub fn new(resolver: Resolver, clear_log: PathBuf) -> Arc<Self> {
         Arc::new(Self {
             resolver: RwLock::new(Arc::new(resolver)),
-            local_mode: RwLock::new(false),
             lan: RwLock::new(Lan::default()),
-            clear: Mutex::new(Vec::new()),
+            clear: Mutex::new(Clear { path: clear_log, names: Vec::new(), omitted: 0 }),
             active: AtomicUsize::new(0),
         })
     }
@@ -69,49 +76,68 @@ impl Shared {
         self.resolver.read().map(|r| r.clone()).expect("resolver lock")
     }
 
-    fn slot(&self) -> Option<Slot<'_>> {
+    fn slot(self: &Arc<Self>) -> Option<Slot> {
         if self.active.fetch_add(1, Ordering::SeqCst) >= MAX_ACTIVE {
             self.active.fetch_sub(1, Ordering::SeqCst);
             return None;
         }
-        Some(Slot(&self.active))
+        Some(Slot(self.clone()))
     }
 
     fn route(&self, query: &[u8]) -> Route {
         let lan = self.lan.read().map(|l| l.clone()).unwrap_or_default();
-        let local_mode = self.local_mode.read().map(|m| *m).unwrap_or(false);
-        let name = dns::question(query);
-        let local_name = name.as_deref().is_some_and(|n| dns::is_local(n, lan.domain.as_deref()));
-        if lan.servers.is_empty() || !(local_name || local_mode) {
-            return Route::Encrypted;
+        let Some(name) = dns::question(query) else { return Route::Unavailable };
+        if dns::is_local(&name, lan.domain.as_deref()) {
+            return if lan.servers.is_empty() { Route::Unavailable } else { Route::Network(lan, None) };
         }
-        if !local_name
-            && let (Some(name), Ok(mut clear)) = (name, self.clear.lock())
-            && clear.len() < MAX_PENDING
-        {
-            clear.push(name);
+        if lan.local_mode && !lan.servers.is_empty() {
+            return Route::Network(lan, Some(name));
         }
-        Route::Network(lan.servers)
+        Route::Encrypted
+    }
+
+    fn record_clear(&self, network: &str, name: &str) {
+        if let Ok(mut clear) = self.clear.lock() {
+            logbook::clear_name(&clear.path, network, name);
+            if clear.names.len() < MAX_PENDING {
+                clear.names.push(name.to_owned());
+            } else {
+                clear.omitted += 1;
+            }
+        }
     }
 
     fn resolve(&self, query: &[u8], tcp: bool) -> Option<Vec<u8>> {
         match self.route(query) {
             Route::Encrypted => self.resolver().resolve(query),
-            Route::Network(servers) => servers.into_iter().find_map(|s| exchange(s, query, tcp, NETWORK_TIMEOUT).ok()),
+            Route::Network(lan, name) => lan.servers.into_iter().find_map(|server| {
+                exchange_with(server, query, tcp, NETWORK_TIMEOUT, || {
+                    if let Some(name) = &name {
+                        self.record_clear(&lan.label, name);
+                    }
+                })
+                .ok()
+            }),
+            Route::Unavailable => None,
         }
     }
 }
 
 pub fn exchange(server: SocketAddr, query: &[u8], tcp: bool, timeout: Duration) -> Result<Vec<u8>> {
-    if tcp { exchange_tcp(server, query, timeout) } else { exchange_udp(server, query, timeout) }
+    exchange_with(server, query, tcp, timeout, || {})
 }
 
-fn exchange_udp(server: SocketAddr, query: &[u8], timeout: Duration) -> Result<Vec<u8>> {
+fn exchange_with(server: SocketAddr, query: &[u8], tcp: bool, timeout: Duration, sent: impl FnOnce()) -> Result<Vec<u8>> {
+    if tcp { exchange_tcp(server, query, timeout, sent) } else { exchange_udp(server, query, timeout, sent) }
+}
+
+fn exchange_udp(server: SocketAddr, query: &[u8], timeout: Duration, sent: impl FnOnce()) -> Result<Vec<u8>> {
     let local: SocketAddr = if server.is_ipv4() { ([0, 0, 0, 0], 0).into() } else { ([0u16; 8], 0).into() };
     let socket = UdpSocket::bind(local)?;
     socket.connect(server)?;
     socket.set_read_timeout(Some(timeout))?;
     socket.send(query)?;
+    sent();
     let mut buf = vec![0; 65_535];
     loop {
         let n = socket.recv(&mut buf).with_context(|| format!("{server} did not answer"))?;
@@ -139,14 +165,21 @@ fn write_frame(stream: &mut TcpStream, msg: &[u8]) -> std::io::Result<()> {
     stream.write_all(&frame)
 }
 
-fn exchange_tcp(server: SocketAddr, query: &[u8], timeout: Duration) -> Result<Vec<u8>> {
+fn exchange_tcp(server: SocketAddr, query: &[u8], timeout: Duration, sent: impl FnOnce()) -> Result<Vec<u8>> {
     let mut stream = TcpStream::connect_timeout(&server, timeout)?;
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
     write_frame(&mut stream, query)?;
+    sent();
     let reply = read_frame(&mut stream)?;
     anyhow::ensure!(dns::id(&reply) == dns::id(query), "{server}: unexpected id");
     Ok(reply)
+}
+
+fn spawn_worker(work: impl FnOnce() + Send + 'static) {
+    if let Err(error) = thread::Builder::new().spawn(work) {
+        logbook::log(&format!("cannot start DNS worker: {error}"));
+    }
 }
 
 fn serve_udp(socket: UdpSocket, shared: Arc<Shared>) {
@@ -157,10 +190,11 @@ fn serve_udp(socket: UdpSocket, shared: Arc<Shared>) {
         if n < 12 {
             continue;
         }
+        let Some(slot) = shared.slot() else { continue };
         let query = buf[..n].to_vec();
         let (socket, shared) = (socket.clone(), shared.clone());
-        thread::spawn(move || {
-            let Some(_slot) = shared.slot() else { return };
+        spawn_worker(move || {
+            let _slot = slot;
             let reply = shared.resolve(&query, false).or_else(|| dns::servfail(&query));
             // Réponse DoH plus grande que ce que le client accepte en UDP : il repassera en TCP.
             let reply = reply.and_then(|r| if r.len() > dns::udp_limit(&query) { dns::truncated(&r) } else { Some(r) });
@@ -174,10 +208,14 @@ fn serve_udp(socket: UdpSocket, shared: Arc<Shared>) {
 fn serve_tcp(listener: TcpListener, shared: Arc<Shared>) {
     for stream in listener.incoming() {
         let Ok(mut stream) = stream else { continue };
+        let Some(slot) = shared.slot() else { continue };
         let shared = shared.clone();
-        thread::spawn(move || {
-            let Some(_slot) = shared.slot() else { return };
-            stream.set_read_timeout(Some(Duration::from_secs(10))).ok();
+        spawn_worker(move || {
+            let _slot = slot;
+            let timeout = Some(Duration::from_secs(10));
+            if stream.set_read_timeout(timeout).and_then(|()| stream.set_write_timeout(timeout)).is_err() {
+                return;
+            }
             while let Ok(query) = read_frame(&mut stream) {
                 let Some(reply) = shared.resolve(&query, true).or_else(|| dns::servfail(&query)) else { return };
                 if write_frame(&mut stream, &reply).is_err() {
@@ -212,18 +250,19 @@ mod tests {
 
     fn shared(local_mode: bool, lan: bool) -> Arc<Shared> {
         let config = Config::parse(include_str!("../config.example.toml")).unwrap();
-        let shared = Shared::new(Resolver::new(&config).unwrap());
-        *shared.local_mode.write().unwrap() = local_mode;
+        let shared = Shared::new(Resolver::new(&config).unwrap(), config.clear_log.clone());
+        shared.lan.write().unwrap().local_mode = local_mode;
         if lan {
-            *shared.lan.write().unwrap() = Lan { servers: vec![SocketAddr::from(([192, 168, 1, 1], 53))], domain: Some("home".into()) };
+            *shared.lan.write().unwrap() =
+                Lan { servers: vec![SocketAddr::from(([192, 168, 1, 1], 53))], domain: Some("home".into()), local_mode, ..Lan::default() };
         }
         shared
     }
 
     fn network(route: Route) -> Option<Vec<SocketAddr>> {
         match route {
-            Route::Encrypted => None,
-            Route::Network(servers) => Some(servers),
+            Route::Encrypted | Route::Unavailable => None,
+            Route::Network(lan, _) => Some(lan.servers),
         }
     }
 
@@ -234,17 +273,19 @@ mod tests {
         assert_eq!(network(encrypted.route(&dns::query(1, "example.com", 1))), None);
         assert_eq!(network(encrypted.route(&dns::query(1, "12.1.168.192.in-addr.arpa", 12))), lan);
         assert_eq!(network(encrypted.route(&dns::query(1, "nas.home", 1))), lan);
-        assert!(encrypted.clear.lock().unwrap().is_empty());
+        assert!(encrypted.clear.lock().unwrap().names.is_empty());
 
         let local = shared(true, true);
         assert_eq!(network(local.route(&dns::query(1, "example.com", 1))), lan);
         assert_eq!(network(local.route(&dns::query(1, "printer.local", 1))), lan);
-        assert_eq!(*local.clear.lock().unwrap(), vec!["example.com".to_owned()]);
+        assert!(local.clear.lock().unwrap().names.is_empty());
     }
 
     #[test]
-    fn no_network_dns_stays_encrypted() {
-        assert_eq!(network(shared(true, false).route(&dns::query(1, "nas.lan", 1))), None);
+    fn local_names_fail_closed_without_network_dns() {
+        let shared = shared(true, false);
+        assert!(matches!(shared.route(&dns::query(1, "nas.lan", 1)), Route::Unavailable));
+        assert!(matches!(shared.route(&dns::query(1, "example.com", 1)), Route::Encrypted));
     }
 
     /// Faux DNS du réseau : répond à chaque requête UDP en la renvoyant avec le bit « réponse ».
@@ -308,7 +349,10 @@ mod tests {
     #[test]
     fn local_mode_relays_to_the_network_dns_and_reports_only_foreign_names() {
         let shared = shared(true, false);
-        *shared.lan.write().unwrap() = Lan { servers: vec![fake_network_dns(false)], domain: Some("home".into()) };
+        *shared.lan.write().unwrap() =
+            Lan { servers: vec![fake_network_dns(false)], domain: Some("home".into()), local_mode: true, ..Lan::default() };
+        let log = std::env::temp_dir().join(format!("abdns-clear-{}.log", std::process::id()));
+        shared.clear.lock().unwrap().path.clone_from(&log);
         let listen = SocketAddr::from(([127, 0, 0, 1], free_udp_port()));
         start(&[listen], &shared).unwrap();
 
@@ -324,15 +368,26 @@ mod tests {
         ask(1, "example.com");
         ask(2, "nas.home");
         ask(3, "printer.local");
-        assert_eq!(*shared.clear.lock().unwrap(), vec!["example.com".to_owned()]);
+        {
+            let mut clear = shared.clear.lock().unwrap();
+            assert_eq!(clear.names, vec!["example.com".to_owned()]);
+            clear.names.resize(MAX_PENDING, "example.com".to_owned());
+        }
+        ask(4, "overflow.example");
+        assert_eq!(shared.clear.lock().unwrap().omitted, 1);
+        let names = std::fs::read_to_string(&log).unwrap();
+        std::fs::remove_file(&log).unwrap();
+        assert!(names.lines().any(|line| line.ends_with(" example.com")));
+        assert!(names.lines().any(|line| line.ends_with(" overflow.example")));
+        assert!(!names.contains("nas.home") && !names.contains("printer.local"));
     }
 
     #[test]
     fn encrypted_failure_answers_servfail_without_leaking() {
         // Mode chiffré, serveur DoH injoignable : SERVFAIL au client, rien en clair.
         let dead = Config::parse("[[server]]\nname = \"dead\"\nurl = \"https://127.0.0.1:9/dns-query\"\n").unwrap();
-        let shared = Shared::new(Resolver::new(&dead).unwrap());
-        *shared.lan.write().unwrap() = Lan { servers: vec![SocketAddr::from(([192, 0, 2, 1], 53))], domain: None };
+        let shared = Shared::new(Resolver::new(&dead).unwrap(), dead.clear_log.clone());
+        *shared.lan.write().unwrap() = Lan { servers: vec![SocketAddr::from(([192, 0, 2, 1], 53))], ..Lan::default() };
         let listen = SocketAddr::from(([127, 0, 0, 1], free_udp_port()));
         start(&[listen], &shared).unwrap();
         let client = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -341,6 +396,6 @@ mod tests {
         let mut buf = [0; 512];
         let n = client.recv(&mut buf).expect("the relay answers");
         assert_eq!((dns::id(&buf[..n]), dns::rcode(&buf[..n])), (Some(9), Some(2)));
-        assert!(shared.clear.lock().unwrap().is_empty());
+        assert!(shared.clear.lock().unwrap().names.is_empty());
     }
 }

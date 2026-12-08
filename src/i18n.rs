@@ -61,13 +61,13 @@ impl Text {
     }
 
     pub fn restored_title(&self) -> String {
-        self.pick("Encrypted DNS restored".into(), "DNS chiffré rétabli".into())
+        self.pick("Plaintext fallback ended".into(), "Fin du secours en clair".into())
     }
 
     pub fn restored_body(&self, minutes: u64, names: usize) -> String {
         self.pick(
-            format!("After {minutes} min in clear; {names} name(s) sent to the network DNS."),
-            format!("Après {minutes} min en clair ; {names} domaine(s) demandé(s) au réseau."),
+            format!("After {minutes} min in clear; {names} distinct name(s) tracked in the summary."),
+            format!("Après {minutes} min en clair ; {names} domaine(s) distinct(s) compté(s) dans le bilan."),
         )
     }
 

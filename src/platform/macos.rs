@@ -1,8 +1,10 @@
 //! macOS : outils du système uniquement (route, ipconfig, networksetup, osascript, launchctl).
 
+use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 
 use anyhow::{Context, Result, ensure};
 
@@ -14,9 +16,10 @@ const LABEL: &str = "com.abnd.abdns";
 const PLIST: &str = "/Library/LaunchDaemons/com.abnd.abdns.plist";
 const NEWSYSLOG: &str = "/etc/newsyslog.d/abdns.conf";
 const LOG_DIR: &str = "/var/log/abdns";
+static TOUCHED: Mutex<BTreeMap<String, Vec<String>>> = Mutex::new(BTreeMap::new());
 
 fn output(program: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new(program).args(args).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+    let out = Command::new(program).args(args).env("LC_ALL", "C").stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
@@ -63,7 +66,7 @@ pub fn network() -> Option<Network> {
     let packet = output("/usr/sbin/ipconfig", &["getpacket", &interface]).unwrap_or_default();
     let ports = output("/usr/sbin/networksetup", &["-listallhardwareports"]).unwrap_or_default();
     let label = hardware_port(&ports, &interface).unwrap_or(&interface).to_owned();
-    Some(Network { dns: dhcp_dns(&packet), domain: dhcp_domain(&packet), label, interface, gateway })
+    Some(Network { dns: dhcp_dns(&packet), scope_id: 0, domain: dhcp_domain(&packet), label, interface, gateway })
 }
 
 /// Nom du port matériel d'une interface : « Hardware Port: Wi-Fi » suivi de « Device: en0 ».
@@ -84,35 +87,77 @@ pub fn keep_system_dns(_config: &Config) -> Result<()> {
     Ok(())
 }
 
-/// `relay` : DNS des services réseau sur le relais ; sinon, DNS du réseau (réglage vidé).
-pub fn set_system_dns(config: &Config, relay: bool) -> Result<()> {
-    let servers: Vec<String> = if relay {
-        let mut ips: Vec<String> = config.listen.iter().map(|a| a.ip().to_string()).collect();
-        ips.dedup();
-        ips
+fn manual_dns(service: &str) -> Result<Vec<String>> {
+    let current = output("/usr/sbin/networksetup", &["-getdnsservers", service])
+        .with_context(|| format!("cannot read DNS settings for {service}"))?;
+    parse_manual_dns(&current).with_context(|| format!("unrecognized DNS settings for {service}"))
+}
+
+fn parse_manual_dns(current: &str) -> Option<Vec<String>> {
+    if current.starts_with("There aren't any DNS Servers set on ") {
+        return Some(Vec::new());
+    }
+    let servers: Vec<_> = current.lines().map(str::trim).filter(|s| !s.is_empty()).collect();
+    (!servers.is_empty() && servers.iter().all(|s| s.split('%').next().is_some_and(|s| s.parse::<IpAddr>().is_ok())))
+        .then(|| servers.into_iter().map(str::to_owned).collect())
+}
+
+fn write_dns(service: &str, servers: &[String]) -> bool {
+    let mut command = Command::new("/usr/sbin/networksetup");
+    command.args(["-setdnsservers", service]).stdin(Stdio::null());
+    if servers.is_empty() {
+        command.arg("Empty");
     } else {
-        vec!["Empty".to_owned()]
-    };
+        command.args(servers);
+    }
+    command.status().is_ok_and(|s| s.success())
+}
+
+/// Rétablit les réglages manuels précédents des services que le relais cesse de gérer.
+pub fn set_system_dns(config: &Config, relay: bool) -> Result<()> {
+    let mut touched = TOUCHED.lock().map_err(|_| anyhow::anyhow!("network service list lock"))?;
+    if !relay && touched.is_empty() {
+        return Ok(());
+    }
     let known = output("/usr/sbin/networksetup", &["-listallnetworkservices"]).context("networksetup")?;
+    let is_known = |service: &str| known.lines().any(|l| l.trim_start_matches('*') == service);
     let mut failures = Vec::new();
-    for service in &config.network_services {
-        // Service absent de ce Mac (adaptateur jamais branché) : rien à régler.
-        if !known.lines().any(|l| l.trim_start_matches('*') == service) {
-            continue;
+    touched.retain(|service, previous| {
+        if relay && config.network_services.contains(service) {
+            return true;
         }
-        let ok = Command::new("/usr/sbin/networksetup")
-            .arg("-setdnsservers")
-            .arg(service)
-            .args(&servers)
-            .stdin(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-        if !ok {
-            failures.push(service.as_str());
+        if !is_known(service) || write_dns(service, previous) {
+            return false;
+        }
+        failures.push(service.clone());
+        true
+    });
+    if relay {
+        let mut ips: Vec<_> = config.listen.iter().map(|a| a.ip().to_string()).collect();
+        ips.dedup();
+        for service in config.network_services.iter().filter(|s| is_known(s)) {
+            if let Err(error) = take_over_dns(service, &ips, &mut touched) {
+                failures.push(format!("{error:#}"));
+            }
         }
     }
     ensure!(failures.is_empty(), "DNS not set for: {}", failures.join(", "));
     Ok(())
+}
+
+fn take_over_dns(service: &str, ips: &[String], touched: &mut BTreeMap<String, Vec<String>>) -> Result<()> {
+    let current = manual_dns(service)?;
+    if current == ips {
+        return Ok(());
+    }
+    touched.entry(service.to_owned()).or_insert_with(|| current.clone());
+    if write_dns(service, ips) {
+        return Ok(());
+    }
+    if !write_dns(service, &current) {
+        logbook::log(&format!("cannot roll back DNS settings for {service}"));
+    }
+    anyhow::bail!("cannot set DNS for {service}")
 }
 
 /// Utilisateur de la session graphique : (uid, nom). Personne à l'écran de connexion.
@@ -223,6 +268,13 @@ mod tests {
         assert_eq!(dhcp_domain(packet).as_deref(), Some("home"));
         assert!(dhcp_dns("op = BOOTREPLY\n").is_empty());
         assert_eq!(dhcp_domain("domain_name (string): a b\n"), None);
+    }
+
+    #[test]
+    fn reads_manual_dns_before_takeover() {
+        assert_eq!(parse_manual_dns("There aren't any DNS Servers set on Wi-Fi.\n"), Some(Vec::new()));
+        assert_eq!(parse_manual_dns("192.0.2.4\nfe80::1%en0\n"), Some(vec!["192.0.2.4".to_owned(), "fe80::1%en0".to_owned()]),);
+        assert!(parse_manual_dns("networksetup error").is_none());
     }
 
     #[test]

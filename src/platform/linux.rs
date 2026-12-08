@@ -78,7 +78,11 @@ fn external(dns: impl IntoIterator<Item = IpAddr>) -> Vec<IpAddr> {
 /// Adresses de « Link 3 (wlo1): 192.168.1.1 fe80::1%3#nom », sans zone ni nom de serveur.
 fn parse_link_dns(text: &str) -> Vec<IpAddr> {
     let list = text.split_once("): ").map_or("", |(_, list)| list);
-    list.split_whitespace().filter_map(|a| a.split(['%', '#']).next()?.parse().ok()).collect()
+    list.split_whitespace().filter_map(parse_ip).collect()
+}
+
+fn parse_ip(address: &str) -> Option<IpAddr> {
+    address.split(['%', '#']).next()?.parse().ok()
 }
 
 /// Valeur d'une option du bail dans `nmcli -t -f DHCP4.OPTION device show` :
@@ -107,7 +111,15 @@ fn network_dns(interface: &str, lease: &str) -> Vec<IpAddr> {
     if !dns.is_empty() {
         return dns;
     }
-    external(parse_link_dns(&output("resolvectl", &["dns", interface]).unwrap_or_default()))
+    let current = external(parse_link_dns(&output("resolvectl", &["dns", interface]).unwrap_or_default()));
+    if !current.is_empty() {
+        return current;
+    }
+    TOUCHED
+        .lock()
+        .ok()
+        .and_then(|touched| touched.get(interface).cloned().flatten())
+        .map_or_else(Vec::new, |saved| external(saved.dns.iter().filter_map(|v| parse_ip(v))))
 }
 
 /// Groupe des administrateurs (`sudo`, `wheel` ou `admin` selon la distribution).
@@ -129,7 +141,12 @@ pub fn network() -> Option<Network> {
         .map(|name| name.trim().to_owned())
         .filter(|name| !name.is_empty() && name != "--")
         .unwrap_or_else(|| interface.clone());
+    let scope_id = std::fs::read_to_string(Path::new("/sys/class/net").join(&interface).join("ifindex"))
+        .ok()
+        .and_then(|id| id.trim().parse().ok())
+        .unwrap_or_default();
     Some(Network {
+        scope_id,
         dns: network_dns(&interface, &lease),
         domain: lease_domain(&lease),
         label,
@@ -208,24 +225,18 @@ fn nm_view(interface: &str) -> Saved {
 }
 
 /// Le réglage actuel de resolved pour l'interface.
-fn link_state(interface: &str) -> Saved {
-    let words = |what: &str| link_words(&output("resolvectl", &[what, interface]).unwrap_or_default());
-    Saved { dns: words("dns"), domains: words("domain") }
+fn link_state(interface: &str) -> Option<Saved> {
+    let words = |what: &str| output("resolvectl", &[what, interface]).map(|text| link_words(&text));
+    Some(Saved { dns: words("dns")?, domains: words("domain")? })
 }
 
 /// Ce que l'interface doit retrouver : ce que NetworkManager sait, sinon le réglage d'avant abdns
-/// (sans adresse de boucle locale ni `~.` : ce serait le relais).
+/// tel qu’il était avant abdns.
 fn restore_target(nm: Saved, saved: Option<&Saved>) -> Saved {
     if !nm.dns.is_empty() {
         return nm;
     }
-    match saved {
-        Some(saved) => Saved {
-            dns: saved.dns.iter().filter(|w| !is_loopback(w)).cloned().collect(),
-            domains: saved.domains.iter().filter(|d| *d != "~.").cloned().collect(),
-        },
-        None => nm,
-    }
+    saved.cloned().unwrap_or(nm)
 }
 
 /// L'interface envoie son DNS au relais (par ce processus ou par un précédent qui s'est arrêté net).
@@ -236,8 +247,7 @@ fn points_to_relay(interface: &str, relay: &[String]) -> bool {
 
 /// Le réglage d'abdns est en place : DNS sur le relais et toutes les requêtes passant par lui (`~.`).
 fn relay_applied(interface: &str, relay: &[String]) -> bool {
-    points_to_relay(interface, relay)
-        && link_words(&output("resolvectl", &["domain", interface]).unwrap_or_default()).iter().any(|d| d == "~.")
+    link_state(interface).is_some_and(|current| current.dns == relay && current.domains == ["~."])
 }
 
 fn apply(interface: &str, relay: &[String]) -> bool {
@@ -247,16 +257,18 @@ fn apply(interface: &str, relay: &[String]) -> bool {
 }
 
 fn restore(interface: &str, saved: Option<&Saved>) -> bool {
-    let target = restore_target(nm_view(interface), saved);
-    if target.dns.is_empty() {
-        return succeeds("resolvectl", &["revert", interface]);
-    }
+    restore_exact(interface, &restore_target(nm_view(interface), saved))
+}
+
+fn restore_exact(interface: &str, target: &Saved) -> bool {
     let mut dns = vec!["dns", interface];
-    dns.extend(target.dns.iter().map(String::as_str));
+    dns.extend(if target.dns.is_empty() { vec![""] } else { target.dns.iter().map(String::as_str).collect() });
     // Une chaîne vide vide la liste des domaines.
     let mut domain = vec!["domain", interface];
     domain.extend(if target.domains.is_empty() { vec![""] } else { target.domains.iter().map(String::as_str).collect() });
-    succeeds("resolvectl", &dns) && succeeds("resolvectl", &domain)
+    let dns_restored = succeeds("resolvectl", &dns);
+    let domain_restored = succeeds("resolvectl", &domain);
+    dns_restored && domain_restored
 }
 
 /// `relay` : DNS des interfaces sur le relais, toutes les requêtes passant par lui (`~.`) ;
@@ -269,29 +281,59 @@ pub fn set_system_dns(config: &Config, relay: bool) -> Result<()> {
     let ips = listen_ips(config);
     let mut touched = TOUCHED.lock().map_err(|_| anyhow::anyhow!("interface list lock"))?;
     let mut failures = Vec::new();
-    if relay {
-        for interface in uplinks() {
-            let saved = (!points_to_relay(&interface, &ips)).then(|| link_state(&interface));
-            if apply(&interface, &ips) {
-                touched.entry(interface).or_insert(saved);
-            } else {
-                failures.push(interface);
-            }
-        }
-    } else {
-        let mut interfaces = std::mem::take(&mut *touched);
+    let active = if relay { uplinks() } else { Vec::new() };
+    let mut retired: Vec<_> = touched.keys().filter(|interface| !active.contains(interface)).cloned().collect();
+    if !relay {
         for interface in uplinks().into_iter().filter(|i| points_to_relay(i, &ips)) {
-            interfaces.entry(interface).or_insert(None);
-        }
-        for (interface, saved) in interfaces {
-            if !restore(&interface, saved.as_ref()) {
-                failures.push(interface);
+            if !touched.contains_key(&interface) {
+                touched.insert(interface.clone(), None);
+                retired.push(interface);
             }
         }
     }
+    failures.extend(restore_links(retired, &mut touched));
+    failures.extend(apply_links(active, &ips, &mut touched));
     succeeds("resolvectl", &["flush-caches"]);
     ensure!(failures.is_empty(), "DNS not set for: {}", failures.join(", "));
     Ok(())
+}
+
+fn restore_links(interfaces: Vec<String>, touched: &mut BTreeMap<String, Option<Saved>>) -> Vec<String> {
+    let mut failures = Vec::new();
+    for interface in interfaces {
+        if !Path::new("/sys/class/net").join(&interface).exists() || restore(&interface, touched[&interface].as_ref()) {
+            touched.remove(&interface);
+        } else {
+            failures.push(interface);
+        }
+    }
+    failures
+}
+
+fn apply_links(interfaces: Vec<String>, ips: &[String], touched: &mut BTreeMap<String, Option<Saved>>) -> Vec<String> {
+    let mut failures = Vec::new();
+    for interface in interfaces {
+        let Some(previous) = link_state(&interface) else {
+            failures.push(interface);
+            continue;
+        };
+        if previous.dns == ips && previous.domains == ["~."] {
+            continue;
+        }
+        let already_ours = previous.dns.iter().any(|word| parse_ip(word).is_some_and(|ip| ips.contains(&ip.to_string())));
+        if !already_ours {
+            touched.insert(interface.clone(), Some(previous.clone()));
+        } else {
+            touched.entry(interface.clone()).or_insert(None);
+        }
+        if !apply(&interface, ips) {
+            if restore_exact(&interface, &previous) && !already_ours {
+                touched.remove(&interface);
+            }
+            failures.push(interface);
+        }
+    }
+    failures
 }
 
 /// Appelé par la garde : NetworkManager, un nouveau réseau ou un administrateur ont pu changer le
@@ -301,11 +343,13 @@ pub fn keep_system_dns(config: &Config) -> Result<()> {
         return Ok(());
     }
     let ips = listen_ips(config);
-    let lost: Vec<String> = uplinks().into_iter().filter(|i| !relay_applied(i, &ips)).collect();
-    if lost.is_empty() {
+    let uplinks = uplinks();
+    let lost: Vec<_> = uplinks.iter().filter(|i| !relay_applied(i, &ips)).map(String::as_str).collect();
+    let retired = TOUCHED.lock().map_err(|_| anyhow::anyhow!("interface list lock"))?.keys().any(|i| !uplinks.contains(i));
+    if lost.is_empty() && !retired {
         return Ok(());
     }
-    logbook::log(&format!("system DNS changed on {}: setting it again", lost.join(", ")));
+    logbook::log("network interfaces or DNS settings changed: reconciling the relay");
     set_system_dns(config, true)
 }
 
@@ -499,10 +543,10 @@ DHCP4.OPTION[6]:domain_name_servers = 192.168.1.1 127.0.0.1 10.0.0.53\nDHCP4.OPT
         let saved = Saved { dns: vec!["10.9.9.9".into()], domains: vec!["old".into()] };
         // NetworkManager est à jour (le réseau a pu changer depuis le réglage) : il l'emporte.
         assert_eq!(restore_target(nm.clone(), Some(&saved)), nm);
-        // Sans NetworkManager : le réglage d'avant, sans le relais ni `~.`.
+        // Sans NetworkManager : le réglage d'avant.
         let empty = Saved { dns: vec![], domains: vec![] };
         let before = Saved { dns: vec!["10.9.9.9".into(), "127.0.0.1".into(), "::1".into()], domains: vec!["~.".into(), "old".into()] };
-        assert_eq!(restore_target(empty.clone(), Some(&before)), Saved { dns: vec!["10.9.9.9".into()], domains: vec!["old".into()] });
+        assert_eq!(restore_target(empty.clone(), Some(&before)), before);
         // Rien du tout : vide, resolved remet ses valeurs par défaut.
         assert_eq!(restore_target(empty.clone(), None), empty);
     }
