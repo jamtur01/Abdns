@@ -97,6 +97,7 @@ fn service_lifecycle() {
     // 2. La garde écrit l'état (après l'attente de démarrage de 15 s) ; l'outil le lit par la socket.
     let state = wait_for(40, || status(&config)).expect("abdns status answers");
     assert_eq!(state["mode"], "encrypted");
+    assert_eq!(state["system_dns"], "unmanaged");
     assert_eq!(state["forced"], "auto");
     assert_eq!(state["local_fallback"], false);
     assert_eq!(state["servers"][0]["name"], "dead");
@@ -148,6 +149,8 @@ fn service_lifecycle() {
     assert!(exit.success(), "clean exit, got {exit}");
     assert!(log(&stderr).contains("stopped"));
     assert!(!dir.path("state/control.sock").exists(), "the control socket is removed");
+    assert!(!dir.path("state/status.json").exists(), "the status snapshot is removed");
+    assert!(status(&config).is_none());
 }
 
 #[test]

@@ -35,11 +35,7 @@ fn say(lang: Lang, en: &str, fr: &str) -> String {
 fn ask(config: &Config, request: &Request) -> Result<Value> {
     match control::request(&control::socket_path(config), request) {
         Ok(value) => Ok(value),
-        Err(error) if *request == Request::Status => {
-            let path = guard::state_file(config);
-            let text = std::fs::read_to_string(&path).with_context(|| format!("{error:#}; {} unreadable too", path.display()))?;
-            Ok(serde_json::from_str(&text)?)
-        }
+        Err(error) if *request == Request::Status => control::status(config).with_context(|| format!("{error:#}")),
         Err(error) => Err(error.context(say(
             config.language,
             "is abdnsd running, and are you an administrator?",
@@ -56,6 +52,13 @@ fn print_status(lang: Lang, status: &Value) {
         _ => say(lang, "encrypted", "chiffré"),
     };
     println!("{:<12}{mode}", "Mode");
+    let coverage = match status["system_dns"].as_str() {
+        Some("relay") => say(lang, "active interface uses abdns", "l’interface active utilise abdns"),
+        Some("other") => say(lang, "active interface uses another resolver", "l’interface active utilise un autre résolveur"),
+        Some("unmanaged") => say(lang, "unmanaged (--no-system)", "non géré (--no-system)"),
+        _ => say(lang, "coverage unknown", "couverture inconnue"),
+    };
+    println!("{:<12}{coverage}", say(lang, "System DNS", "DNS système"));
     let answering = status["answering_server"].as_str();
     let servers: Vec<String> = status["servers"]
         .as_array()

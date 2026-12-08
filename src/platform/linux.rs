@@ -274,6 +274,10 @@ fn relay_applied(interface: &str, relay: &[String]) -> Option<bool> {
     link_state(interface).map(|current| current.dns == relay && current.domains.iter().any(|domain| domain == "~."))
 }
 
+pub fn system_dns_uses_relay(config: &Config, interface: &str) -> Option<bool> {
+    relay_applied(interface, &listen_ips(config))
+}
+
 fn apply(interface: &str, relay: &[String], previous: &Saved) -> bool {
     let mut domains = previous.domains.clone();
     if !domains.iter().any(|domain| domain == "~.") {

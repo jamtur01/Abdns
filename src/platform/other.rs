@@ -24,6 +24,10 @@ pub fn network(_config: &Config) -> Option<Network> {
     None
 }
 
+pub fn system_dns_uses_relay(_config: &Config, _interface: &str) -> Option<bool> {
+    None
+}
+
 pub fn set_system_dns(_config: &Config, _relay: bool) -> Result<()> {
     bail!("setting the system DNS is not supported on this platform yet")
 }

@@ -177,6 +177,7 @@ pub struct Guard {
     text: Text,
     network: Option<Network>,
     network_watch: platform::NetworkWatch,
+    dns_coverage: Option<bool>,
     local: bool,
     failures: u32,
     next_check: u64,
@@ -211,6 +212,7 @@ impl Guard {
             text,
             network: None,
             network_watch: platform::NetworkWatch::default(),
+            dns_coverage: None,
             local: false,
             failures: 0,
             next_check: 0,
@@ -387,6 +389,14 @@ impl Guard {
     fn write_state(&self, force: Force, answering: Option<usize>, resolver: &Resolver) {
         let servers: Vec<_> = resolver.snapshot().into_iter().map(|(name, up)| json!({ "name": name, "up": up })).collect();
         let state = json!({
+            "pid": std::process::id(),
+            "service": "running",
+            "system_dns": match (self.system, self.dns_coverage) {
+                (false, _) => "unmanaged",
+                (true, Some(true)) => "relay",
+                (true, Some(false)) => "other",
+                (true, None) => "unknown",
+            },
             "mode": if self.local { "local" } else { "encrypted" },
             "forced": force.name(),
             "answering_server": answering.map(|i| resolver.name(i)),
@@ -513,6 +523,15 @@ impl Guard {
             self.set_network(platform::network(&self.config), now, association_changed);
             self.reload(now, reload);
             self.keep_system_dns();
+            let coverage = self
+                .network
+                .as_ref()
+                .filter(|_| self.system)
+                .and_then(|network| platform::system_dns_uses_relay(&self.config, &network.interface));
+            if coverage != self.dns_coverage {
+                self.dns_coverage = coverage;
+                self.next_check = now;
+            }
         }
         if now >= self.next_check {
             self.check(now);

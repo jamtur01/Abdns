@@ -38,6 +38,24 @@ impl NetworkWatch {
     }
 }
 
+#[cfg(unix)]
+pub(crate) fn process_alive(pid: u32) -> bool {
+    unsafe extern "C" {
+        fn kill(pid: i32, signal: i32) -> i32;
+    }
+    let Ok(pid) = i32::try_from(pid) else { return false };
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: a positive PID and signal zero only query existence and permission.
+    (unsafe { kill(pid, 0) == 0 }) || std::io::Error::last_os_error().kind() == std::io::ErrorKind::PermissionDenied
+}
+
+#[cfg(not(unix))]
+pub(crate) fn process_alive(_pid: u32) -> bool {
+    true
+}
+
 /// Réseau par lequel sort le poste.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Network {

@@ -88,6 +88,32 @@ pub fn keep_system_dns(_config: &Config) -> Result<()> {
     Ok(())
 }
 
+fn service_for_interface(text: &str, interface: &str) -> Option<String> {
+    let mut service = None;
+    for line in text.lines() {
+        if let Some((order, name)) = line.split_once(") ")
+            && let Some(order) = order.strip_prefix('(')
+        {
+            service = order.parse::<u32>().is_ok().then_some(name.trim());
+        }
+        if let Some((_, device)) = line.split_once(", Device: ")
+            && device.trim_end_matches(')') == interface
+        {
+            return service.map(str::to_owned);
+        }
+    }
+    None
+}
+
+pub fn system_dns_uses_relay(config: &Config, interface: &str) -> Option<bool> {
+    let services = output("/usr/sbin/networksetup", &["-listnetworkserviceorder"])?;
+    let service = service_for_interface(&services, interface)?;
+    let current = manual_dns(&service).ok()?;
+    let mut addresses: Vec<_> = config.listen.iter().map(|a| a.ip().to_string()).collect();
+    addresses.dedup();
+    Some(current == addresses)
+}
+
 fn manual_dns(service: &str) -> Result<Vec<String>> {
     let current = output("/usr/sbin/networksetup", &["-getdnsservers", service])
         .with_context(|| format!("cannot read DNS settings for {service}"))?;
@@ -297,6 +323,13 @@ mod tests {
         assert_eq!(dhcp_domain(packet).as_deref(), Some("home"));
         assert!(dhcp_dns("op = BOOTREPLY\n").is_empty());
         assert_eq!(dhcp_domain("domain_name (string): a b\n"), None);
+    }
+
+    #[test]
+    fn selects_dns_coverage_for_the_active_device() {
+        let services = "(1) Wi-Fi\n(Hardware Port: Wi-Fi, Device: en0)\n\n(2) USB Ethernet\n(Hardware Port: USB Ethernet, Device: en5)\n";
+        assert_eq!(service_for_interface(services, "en5").as_deref(), Some("USB Ethernet"));
+        assert_eq!(service_for_interface(services, "utun1"), None);
     }
 
     #[test]
