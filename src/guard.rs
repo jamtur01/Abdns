@@ -176,6 +176,8 @@ pub struct Guard {
     shared: Arc<Shared>,
     text: Text,
     network: Option<Network>,
+    network_watch: platform::NetworkWatch,
+    dns_coverage: Option<bool>,
     local: bool,
     failures: u32,
     next_check: u64,
@@ -209,6 +211,8 @@ impl Guard {
             shared,
             text,
             network: None,
+            network_watch: platform::NetworkWatch::default(),
+            dns_coverage: None,
             local: false,
             failures: 0,
             next_check: 0,
@@ -231,7 +235,7 @@ impl Guard {
         if self.limiter.allow(now) {
             platform::notify(title, body);
         } else {
-            logbook::log(&format!("notification held back: {title} — {body}"));
+            logbook::log(&format!("notification held back: {title}"));
         }
     }
 
@@ -385,6 +389,14 @@ impl Guard {
     fn write_state(&self, force: Force, answering: Option<usize>, resolver: &Resolver) {
         let servers: Vec<_> = resolver.snapshot().into_iter().map(|(name, up)| json!({ "name": name, "up": up })).collect();
         let state = json!({
+            "pid": std::process::id(),
+            "service": "running",
+            "system_dns": match (self.system, self.dns_coverage) {
+                (false, _) => "unmanaged",
+                (true, Some(true)) => "relay",
+                (true, Some(false)) => "other",
+                (true, None) => "unknown",
+            },
             "mode": if self.local { "local" } else { "encrypted" },
             "forced": force.name(),
             "answering_server": answering.map(|i| resolver.name(i)),
@@ -393,7 +405,8 @@ impl Guard {
             "local_fallback": self.config.local_fallback,
             "network": self.network.as_ref().map(|n| json!({
                 "name": n.label, "interface": n.interface, "gateway": n.gateway,
-                "dns": n.dns.iter().map(IpAddr::to_string).collect::<Vec<_>>(), "domain": n.domain,
+                "dns": n.dns.iter().map(IpAddr::to_string).collect::<Vec<_>>(),
+                "domain": n.domains.first(), "domains": n.domains,
             })),
             "clear_since": self.local.then(|| logbook::date(self.local_since)),
             "clear_names": self.clear_total,
@@ -406,12 +419,8 @@ impl Guard {
         }
     }
 
-    fn update_network(&mut self, now: u64) {
-        self.set_network(platform::network(), now);
-    }
-
-    fn set_network(&mut self, current: Option<Network>, now: u64) {
-        if current == self.network {
+    fn set_network(&mut self, current: Option<Network>, now: u64, association_changed: bool) {
+        if !association_changed && current == self.network {
             return;
         }
         self.go_encrypted(now);
@@ -424,7 +433,7 @@ impl Guard {
             .as_ref()
             .map(|n| Lan {
                 servers: n.dns_servers(),
-                domain: n.domain.clone(),
+                domains: n.domains.clone(),
                 label: n.label.split_whitespace().collect::<Vec<_>>().join("_"),
                 ..Lan::default()
             })
@@ -467,9 +476,7 @@ impl Guard {
             next.state_dir.clone_from(&self.config.state_dir);
         }
         let resolver = Arc::new(Resolver::new(&next)?);
-        if let Some(parent) = next.clear_log.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent)?;
-        }
+        logbook::prepare_clear_log(&next.clear_log)?;
         let services_changed = next.network_services != self.config.network_services;
         if !next.local_fallback && self.force() == Force::Auto {
             self.go_encrypted(now);
@@ -507,11 +514,24 @@ impl Guard {
         if self.signals.check.swap(false, Ordering::SeqCst) {
             self.next_check = now;
         }
-        if now >= self.next_network {
+        let association_changed = self.system && self.network_watch.changed();
+        if association_changed || now >= self.next_network {
             self.next_network = now + NETWORK_EVERY;
-            self.update_network(now);
+            if association_changed {
+                self.set_local_mode(false);
+            }
+            self.set_network(platform::network(&self.config), now, association_changed);
             self.reload(now, reload);
             self.keep_system_dns();
+            let coverage = self
+                .network
+                .as_ref()
+                .filter(|_| self.system)
+                .and_then(|network| platform::system_dns_uses_relay(&self.config, &network.interface));
+            if coverage != self.dns_coverage {
+                self.dns_coverage = coverage;
+                self.next_check = now;
+            }
         }
         if now >= self.next_check {
             self.check(now);
@@ -529,7 +549,9 @@ impl Guard {
             if let Some(destination) = portal(&self.network_dns()) {
                 self.portal_opened = key;
                 self.notify(now, &self.text.portal_title(), &self.text.portal_body());
-                platform::open(&destination);
+                if let Err(error) = thread::Builder::new().spawn(move || platform::open(&destination)) {
+                    logbook::log(&format!("cannot start portal browser: {error}"));
+                }
             }
         }
         if now >= self.next_reminder {
@@ -625,13 +647,13 @@ mod tests {
             label: "Wi-Fi".into(),
             dns: vec!["192.0.2.1".parse().unwrap()],
             scope_id: 0,
-            domain: None,
+            domains: Vec::new(),
         };
-        guard.set_network(Some(network.clone()), 1);
+        guard.set_network(Some(network.clone()), 1, false);
         guard.go_local(2, "test");
         guard.failures = 2;
         assert!(guard.shared.lan.read().unwrap().local_mode);
-        guard.set_network(Some(Network { dns: vec!["192.0.2.2".parse().unwrap()], ..network }), 3);
+        guard.set_network(Some(network), 3, true);
         assert!(!guard.shared.lan.read().unwrap().local_mode);
         assert!(!guard.local);
         assert_eq!(guard.failures, 0);

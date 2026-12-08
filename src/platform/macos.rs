@@ -1,6 +1,5 @@
 //! macOS : outils du système uniquement (route, ipconfig, networksetup, osascript, launchctl).
 
-use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -9,6 +8,7 @@ use std::sync::Mutex;
 use anyhow::{Context, Result, ensure};
 
 use super::Network;
+use super::dns_journal::DnsJournal;
 use crate::config::Config;
 use crate::logbook;
 
@@ -16,7 +16,8 @@ const LABEL: &str = "com.abnd.abdns";
 const PLIST: &str = "/Library/LaunchDaemons/com.abnd.abdns.plist";
 const NEWSYSLOG: &str = "/etc/newsyslog.d/abdns.conf";
 const LOG_DIR: &str = "/var/log/abdns";
-static TOUCHED: Mutex<BTreeMap<String, Vec<String>>> = Mutex::new(BTreeMap::new());
+const DNS_JOURNAL: &str = "/var/db/abdns/system-dns.json";
+static DNS_WRITE: Mutex<()> = Mutex::new(());
 
 fn output(program: &str, args: &[&str]) -> Option<String> {
     let out = Command::new(program).args(args).env("LC_ALL", "C").stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
@@ -58,7 +59,7 @@ pub fn admin_gid() -> Option<u32> {
     Some(80)
 }
 
-pub fn network() -> Option<Network> {
+pub fn network(_config: &Config) -> Option<Network> {
     let route = output("/sbin/route", &["-n", "get", "default"])?;
     let interface = field(&route, "interface")?.to_owned();
     let gateway = field(&route, "gateway").unwrap_or("-").to_owned();
@@ -66,7 +67,7 @@ pub fn network() -> Option<Network> {
     let packet = output("/usr/sbin/ipconfig", &["getpacket", &interface]).unwrap_or_default();
     let ports = output("/usr/sbin/networksetup", &["-listallhardwareports"]).unwrap_or_default();
     let label = hardware_port(&ports, &interface).unwrap_or(&interface).to_owned();
-    Some(Network { dns: dhcp_dns(&packet), scope_id: 0, domain: dhcp_domain(&packet), label, interface, gateway })
+    Some(Network { dns: dhcp_dns(&packet), scope_id: 0, domains: dhcp_domain(&packet).into_iter().collect(), label, interface, gateway })
 }
 
 /// Nom du port matériel d'une interface : « Hardware Port: Wi-Fi » suivi de « Device: en0 ».
@@ -85,6 +86,32 @@ fn hardware_port<'a>(ports: &'a str, interface: &str) -> Option<&'a str> {
 /// Le réglage est attaché au service réseau (« Wi-Fi »), pas au réseau rejoint : rien à refaire.
 pub fn keep_system_dns(_config: &Config) -> Result<()> {
     Ok(())
+}
+
+fn service_for_interface(text: &str, interface: &str) -> Option<String> {
+    let mut service = None;
+    for line in text.lines() {
+        if let Some((order, name)) = line.split_once(") ")
+            && let Some(order) = order.strip_prefix('(')
+        {
+            service = order.parse::<u32>().is_ok().then_some(name.trim());
+        }
+        if let Some((_, device)) = line.split_once(", Device: ")
+            && device.trim_end_matches(')') == interface
+        {
+            return service.map(str::to_owned);
+        }
+    }
+    None
+}
+
+pub fn system_dns_uses_relay(config: &Config, interface: &str) -> Option<bool> {
+    let services = output("/usr/sbin/networksetup", &["-listnetworkserviceorder"])?;
+    let service = service_for_interface(&services, interface)?;
+    let current = manual_dns(&service).ok()?;
+    let mut addresses: Vec<_> = config.listen.iter().map(|a| a.ip().to_string()).collect();
+    addresses.dedup();
+    Some(current == addresses)
 }
 
 fn manual_dns(service: &str) -> Result<Vec<String>> {
@@ -115,14 +142,16 @@ fn write_dns(service: &str, servers: &[String]) -> bool {
 
 /// Rétablit les réglages manuels précédents des services que le relais cesse de gérer.
 pub fn set_system_dns(config: &Config, relay: bool) -> Result<()> {
-    let mut touched = TOUCHED.lock().map_err(|_| anyhow::anyhow!("network service list lock"))?;
-    if !relay && touched.is_empty() {
+    let _write = DNS_WRITE.try_lock().map_err(|_| anyhow::anyhow!("system DNS is already being updated"))?;
+    let mut journal = DnsJournal::<Vec<String>>::load(Path::new(DNS_JOURNAL))?;
+    if !relay && journal.entries.is_empty() {
         return Ok(());
     }
     let known = output("/usr/sbin/networksetup", &["-listallnetworkservices"]).context("networksetup")?;
     let is_known = |service: &str| known.lines().any(|l| l.trim_start_matches('*') == service);
     let mut failures = Vec::new();
-    touched.retain(|service, previous| {
+    let before = journal.entries.len();
+    journal.entries.retain(|service, previous| {
         if relay && config.network_services.contains(service) {
             return true;
         }
@@ -132,11 +161,14 @@ pub fn set_system_dns(config: &Config, relay: bool) -> Result<()> {
         failures.push(service.clone());
         true
     });
+    if journal.entries.len() != before {
+        journal.save()?;
+    }
     if relay {
         let mut ips: Vec<_> = config.listen.iter().map(|a| a.ip().to_string()).collect();
         ips.dedup();
         for service in config.network_services.iter().filter(|s| is_known(s)) {
-            if let Err(error) = take_over_dns(service, &ips, &mut touched) {
+            if let Err(error) = take_over_dns(service, &ips, &mut journal) {
                 failures.push(format!("{error:#}"));
             }
         }
@@ -145,12 +177,18 @@ pub fn set_system_dns(config: &Config, relay: bool) -> Result<()> {
     Ok(())
 }
 
-fn take_over_dns(service: &str, ips: &[String], touched: &mut BTreeMap<String, Vec<String>>) -> Result<()> {
+fn take_over_dns(service: &str, ips: &[String], journal: &mut DnsJournal<Vec<String>>) -> Result<()> {
     let current = manual_dns(service)?;
     if current == ips {
         return Ok(());
     }
-    touched.entry(service.to_owned()).or_insert_with(|| current.clone());
+    if !journal.entries.contains_key(service) {
+        journal.entries.insert(service.to_owned(), current.clone());
+        if let Err(error) = journal.save() {
+            journal.entries.remove(service);
+            return Err(error);
+        }
+    }
     if write_dns(service, ips) {
         return Ok(());
     }
@@ -179,7 +217,7 @@ fn as_console_user(program: &str, args: &[&str]) {
 
 /// Titre et texte passés en arguments à osascript : aucun échappement à faire.
 pub fn notify(title: &str, body: &str) {
-    logbook::log(&format!("notification: {title} — {body}"));
+    logbook::log(&format!("notification: {title}"));
     as_console_user(
         "/usr/bin/osascript",
         &["-e", "on run argv", "-e", "display notification (item 2 of argv) with title (item 1 of argv)", "-e", "end run", title, body],
@@ -223,6 +261,23 @@ fn launchctl(args: &[&str]) -> bool {
 }
 
 /// Service launchd sans gestionnaire de paquets : abdnsd installé à côté d'abdns.
+pub fn prepare_service_log() -> Result<()> {
+    let entries = match std::fs::read_dir(LOG_DIR) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if entry.file_type()?.is_file() && (name == "abdns.log" || name.starts_with("abdns.log.")) {
+            logbook::restrict_existing_log(&entry.path()).with_context(|| format!("cannot restrict {}", entry.path().display()))?;
+        }
+    }
+    Ok(())
+}
+
 pub fn install(config: &Path) -> Result<()> {
     let program = std::env::current_exe()?.canonicalize()?.with_file_name("abdnsd");
     ensure!(program.exists(), "{} not found next to abdns", program.display());
@@ -230,7 +285,7 @@ pub fn install(config: &Path) -> Result<()> {
     std::fs::create_dir_all(LOG_DIR)?;
     std::fs::write(PLIST, plist(&program, &config)).with_context(|| format!("cannot write {PLIST} (run with sudo)"))?;
     // Rotation à 1 Mio, 3 générations compressées.
-    std::fs::write(NEWSYSLOG, format!("{LOG_DIR}/abdns.log 644 3 1024 * Z\n"))?;
+    std::fs::write(NEWSYSLOG, format!("{LOG_DIR}/abdns.log 600 3 1024 * Z\n"))?;
     launchctl(&["bootout", &format!("system/{LABEL}")]);
     ensure!(launchctl(&["bootstrap", "system", PLIST]), "launchctl bootstrap {PLIST} failed");
     Ok(())
@@ -268,6 +323,13 @@ mod tests {
         assert_eq!(dhcp_domain(packet).as_deref(), Some("home"));
         assert!(dhcp_dns("op = BOOTREPLY\n").is_empty());
         assert_eq!(dhcp_domain("domain_name (string): a b\n"), None);
+    }
+
+    #[test]
+    fn selects_dns_coverage_for_the_active_device() {
+        let services = "(1) Wi-Fi\n(Hardware Port: Wi-Fi, Device: en0)\n\n(2) USB Ethernet\n(Hardware Port: USB Ethernet, Device: en5)\n";
+        assert_eq!(service_for_interface(services, "en5").as_deref(), Some("USB Ethernet"));
+        assert_eq!(service_for_interface(services, "utun1"), None);
     }
 
     #[test]

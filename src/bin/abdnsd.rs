@@ -33,8 +33,10 @@ fn run(config_path: &Path, system: bool) -> Result<()> {
     );
 
     std::fs::create_dir_all(&config.state_dir).with_context(|| format!("cannot create {}", config.state_dir.display()))?;
-    if let Some(parent) = config.clear_log.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).with_context(|| format!("cannot create {}", parent.display()))?;
+    logbook::prepare_clear_log(&config.clear_log)?;
+    #[cfg(target_os = "macos")]
+    if system {
+        platform::prepare_service_log()?;
     }
     let config = Arc::new(config);
     if system {
@@ -71,6 +73,9 @@ fn run(config_path: &Path, system: bool) -> Result<()> {
             return Err(error);
         }
     };
+    if let Err(error) = remove_status(&config) {
+        logbook::log(&format!("{error:#}"));
+    }
     std::fs::remove_file(config.state_dir.join("failure-notified")).ok();
     if !guard::wait_encrypted(&shared.resolver(), 15, &stop) {
         logbook::log("no encrypted server answers yet: the guard will decide");
@@ -87,9 +92,20 @@ fn run(config_path: &Path, system: bool) -> Result<()> {
     guard::Guard::new(config.clone(), config_path.to_path_buf(), system, shared, signals).run(&stop);
     let restored = if system { platform::set_system_dns(&config, false) } else { Ok(()) };
     std::fs::remove_file(control::socket_path(&config)).ok();
+    let removed = remove_status(&config);
     restored.context("cannot restore system DNS")?;
+    removed?;
     logbook::log("stopped");
     Ok(())
+}
+
+fn remove_status(config: &Config) -> Result<()> {
+    let path = guard::state_file(config);
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("cannot remove {}", path.display())),
+    }
 }
 
 fn main() -> Result<()> {

@@ -1,15 +1,16 @@
 //! Linux : systemd (`systemctl`, `loginctl`), systemd-resolved (`resolvectl`) pour régler le DNS,
 //! NetworkManager (`nmcli`) pour lire le bail DHCP quand il est là, `ip` pour la route.
 
-use std::collections::BTreeMap;
 use std::net::IpAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 
 use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
 
 use super::Network;
+use super::dns_journal::DnsJournal;
 use crate::config::Config;
 use crate::logbook;
 
@@ -20,14 +21,17 @@ const DESKTOP_PATH: &str = "/usr/share/applications/abdns.desktop";
 const DESKTOP_ID: &str = "abdns";
 
 /// Réglage d'une interface avant abdns : DNS et domaines de routage de resolved.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 struct Saved {
     dns: Vec<String>,
     domains: Vec<String>,
 }
 
-/// Interfaces réglées sur le relais par ce processus, avec leur réglage d'avant (s'il était connu).
-static TOUCHED: Mutex<BTreeMap<String, Option<Saved>>> = Mutex::new(BTreeMap::new());
+static DNS_WRITE: Mutex<()> = Mutex::new(());
+
+fn journal_path(config: &Config) -> PathBuf {
+    config.state_dir.join("system-dns.json")
+}
 
 fn output(program: &str, args: &[&str]) -> Option<String> {
     let out = Command::new(program).args(args).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
@@ -106,7 +110,7 @@ fn lease_domain(lease: &str) -> Option<String> {
 
 /// Le bail de NetworkManager ne change pas quand abdns règle le DNS de resolved : il reste la
 /// source du DNS du réseau. Sans NetworkManager, le DNS que resolved a pour l'interface.
-fn network_dns(interface: &str, lease: &str) -> Vec<IpAddr> {
+fn network_dns(interface: &str, lease: &str, config: &Config) -> Vec<IpAddr> {
     let dns = lease_dns(lease);
     if !dns.is_empty() {
         return dns;
@@ -115,11 +119,14 @@ fn network_dns(interface: &str, lease: &str) -> Vec<IpAddr> {
     if !current.is_empty() {
         return current;
     }
-    TOUCHED
-        .lock()
-        .ok()
-        .and_then(|touched| touched.get(interface).cloned().flatten())
-        .map_or_else(Vec::new, |saved| external(saved.dns.iter().filter_map(|v| parse_ip(v))))
+    let journal = match DnsJournal::<Saved>::load(&journal_path(config)) {
+        Ok(journal) => journal,
+        Err(error) => {
+            logbook::log(&format!("{error:#}"));
+            return Vec::new();
+        }
+    };
+    journal.entries.get(interface).map_or_else(Vec::new, |saved| external(saved.dns.iter().filter_map(|v| parse_ip(v))))
 }
 
 /// Groupe des administrateurs (`sudo`, `wheel` ou `admin` selon la distribution).
@@ -133,7 +140,24 @@ pub fn admin_gid() -> Option<u32> {
     })
 }
 
-pub fn network() -> Option<Network> {
+fn search_domains(words: impl IntoIterator<Item = String>, lease: Option<String>) -> Vec<String> {
+    let mut suffixes: Vec<_> = words
+        .into_iter()
+        .chain(lease)
+        .map(|word| word.trim_start_matches('~').trim_end_matches('.').to_ascii_lowercase())
+        .filter(|word| !word.is_empty())
+        .collect();
+    suffixes.sort_unstable();
+    suffixes.dedup();
+    suffixes
+}
+
+fn network_domains(interface: &str, lease: &str) -> Vec<String> {
+    let domains = output("resolvectl", &["domain", interface]).map_or_else(Vec::new, |text| link_words(&text));
+    search_domains(domains, lease_domain(lease))
+}
+
+pub fn network(config: &Config) -> Option<Network> {
     let route = default_routes().into_iter().next()?;
     let interface = route.interface;
     let lease = output("nmcli", &["-t", "-f", "DHCP4.OPTION", "device", "show", &interface]).unwrap_or_default();
@@ -147,8 +171,8 @@ pub fn network() -> Option<Network> {
         .unwrap_or_default();
     Some(Network {
         scope_id,
-        dns: network_dns(&interface, &lease),
-        domain: lease_domain(&lease),
+        dns: network_dns(&interface, &lease, config),
+        domains: network_domains(&interface, &lease),
         label,
         gateway: route.gateway.unwrap_or_else(|| "-".to_owned()),
         interface,
@@ -246,14 +270,20 @@ fn points_to_relay(interface: &str, relay: &[String]) -> bool {
 }
 
 /// Le réglage d'abdns est en place : DNS sur le relais et toutes les requêtes passant par lui (`~.`).
-fn relay_applied(interface: &str, relay: &[String]) -> bool {
-    link_state(interface).is_some_and(|current| current.dns == relay && current.domains == ["~."])
+fn relay_applied(interface: &str, relay: &[String]) -> Option<bool> {
+    link_state(interface).map(|current| current.dns == relay && current.domains.iter().any(|domain| domain == "~."))
 }
 
-fn apply(interface: &str, relay: &[String]) -> bool {
-    let mut dns = vec!["dns", interface];
-    dns.extend(relay.iter().map(String::as_str));
-    succeeds("resolvectl", &dns) && succeeds("resolvectl", &["domain", interface, "~."])
+pub fn system_dns_uses_relay(config: &Config, interface: &str) -> Option<bool> {
+    relay_applied(interface, &listen_ips(config))
+}
+
+fn apply(interface: &str, relay: &[String], previous: &Saved) -> bool {
+    let mut domains = previous.domains.clone();
+    if !domains.iter().any(|domain| domain == "~.") {
+        domains.push("~.".to_owned());
+    }
+    restore_exact(interface, &Saved { dns: relay.to_vec(), domains })
 }
 
 fn restore(interface: &str, saved: Option<&Saved>) -> bool {
@@ -279,61 +309,64 @@ pub fn set_system_dns(config: &Config, relay: bool) -> Result<()> {
         bail!("systemd-resolved (resolvectl) is required to set the system DNS");
     }
     let ips = listen_ips(config);
-    let mut touched = TOUCHED.lock().map_err(|_| anyhow::anyhow!("interface list lock"))?;
-    let mut failures = Vec::new();
+    let _write = DNS_WRITE.try_lock().map_err(|_| anyhow::anyhow!("system DNS is already being updated"))?;
+    let mut journal = DnsJournal::<Saved>::load(&journal_path(config))?;
     let active = if relay { uplinks() } else { Vec::new() };
-    let mut retired: Vec<_> = touched.keys().filter(|interface| !active.contains(interface)).cloned().collect();
+    let mut retired: Vec<_> = journal.entries.keys().filter(|interface| !active.contains(interface)).cloned().collect();
     if !relay {
         for interface in uplinks().into_iter().filter(|i| points_to_relay(i, &ips)) {
-            if !touched.contains_key(&interface) {
-                touched.insert(interface.clone(), None);
+            if !journal.entries.contains_key(&interface) {
                 retired.push(interface);
             }
         }
     }
-    failures.extend(restore_links(retired, &mut touched));
-    failures.extend(apply_links(active, &ips, &mut touched));
+    let mut failures = restore_links(retired, &mut journal)?;
+    failures.extend(apply_links(active, &ips, &mut journal)?);
     succeeds("resolvectl", &["flush-caches"]);
     ensure!(failures.is_empty(), "DNS not set for: {}", failures.join(", "));
     Ok(())
 }
 
-fn restore_links(interfaces: Vec<String>, touched: &mut BTreeMap<String, Option<Saved>>) -> Vec<String> {
+fn restore_links(interfaces: Vec<String>, journal: &mut DnsJournal<Saved>) -> Result<Vec<String>> {
     let mut failures = Vec::new();
+    let before = journal.entries.len();
     for interface in interfaces {
-        if !Path::new("/sys/class/net").join(&interface).exists() || restore(&interface, touched[&interface].as_ref()) {
-            touched.remove(&interface);
+        if !Path::new("/sys/class/net").join(&interface).exists() || restore(&interface, journal.entries.get(&interface)) {
+            journal.entries.remove(&interface);
         } else {
             failures.push(interface);
         }
     }
-    failures
+    if journal.entries.len() != before {
+        journal.save()?;
+    }
+    Ok(failures)
 }
 
-fn apply_links(interfaces: Vec<String>, ips: &[String], touched: &mut BTreeMap<String, Option<Saved>>) -> Vec<String> {
+fn apply_links(interfaces: Vec<String>, ips: &[String], journal: &mut DnsJournal<Saved>) -> Result<Vec<String>> {
     let mut failures = Vec::new();
     for interface in interfaces {
         let Some(previous) = link_state(&interface) else {
             failures.push(interface);
             continue;
         };
-        if previous.dns == ips && previous.domains == ["~."] {
+        if previous.dns == ips && previous.domains.iter().any(|domain| domain == "~.") {
             continue;
         }
         let already_ours = previous.dns.iter().any(|word| parse_ip(word).is_some_and(|ip| ips.contains(&ip.to_string())));
-        if !already_ours {
-            touched.insert(interface.clone(), Some(previous.clone()));
-        } else {
-            touched.entry(interface.clone()).or_insert(None);
+        if !already_ours && !journal.entries.contains_key(&interface) {
+            journal.entries.insert(interface.clone(), previous.clone());
+            journal.save()?;
         }
-        if !apply(&interface, ips) {
+        if !apply(&interface, ips, &previous) {
             if restore_exact(&interface, &previous) && !already_ours {
-                touched.remove(&interface);
+                journal.entries.remove(&interface);
+                journal.save()?;
             }
             failures.push(interface);
         }
     }
-    failures
+    Ok(failures)
 }
 
 /// Appelé par la garde : NetworkManager, un nouveau réseau ou un administrateur ont pu changer le
@@ -344,8 +377,9 @@ pub fn keep_system_dns(config: &Config) -> Result<()> {
     }
     let ips = listen_ips(config);
     let uplinks = uplinks();
-    let lost: Vec<_> = uplinks.iter().filter(|i| !relay_applied(i, &ips)).map(String::as_str).collect();
-    let retired = TOUCHED.lock().map_err(|_| anyhow::anyhow!("interface list lock"))?.keys().any(|i| !uplinks.contains(i));
+    let lost: Vec<_> = uplinks.iter().filter(|i| relay_applied(i, &ips) != Some(true)).map(String::as_str).collect();
+    let journal = DnsJournal::<Saved>::load(&journal_path(config))?;
+    let retired = journal.entries.keys().any(|i| !uplinks.contains(i));
     if lost.is_empty() && !retired {
         return Ok(());
     }
@@ -416,7 +450,7 @@ fn as_session_user(program: &str, args: &[&str]) {
 }
 
 pub fn notify(title: &str, body: &str) {
-    logbook::log(&format!("notification: {title} — {body}"));
+    logbook::log(&format!("notification: {title}"));
     let hint = format!("--hint=string:desktop-entry:{DESKTOP_ID}");
     as_session_user("notify-send", &["--app-name=abdns", &hint, "--", title, body]);
 }
@@ -531,6 +565,10 @@ DHCP4.OPTION[6]:domain_name_servers = 192.168.1.1 127.0.0.1 10.0.0.53\nDHCP4.OPT
     fn link_words_and_scopes() {
         assert_eq!(link_words("Link 3 (wlo1): ~. lan\n"), ["~.", "lan"]);
         assert!(link_words("Link 3 (wlo1): \n").is_empty());
+        assert_eq!(
+            search_domains(link_words("Link 3 (wlo1): ~. ~Corp.Example local.example."), Some("local.example".into())),
+            ["corp.example", "local.example"]
+        );
         assert_eq!(scoped("fe80::1", "wlo1"), "fe80::1%wlo1");
         assert_eq!(scoped("2001:db8::1", "wlo1"), "2001:db8::1");
         assert_eq!(scoped("192.168.1.1", "wlo1"), "192.168.1.1");

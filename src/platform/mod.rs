@@ -4,6 +4,9 @@
 
 use std::net::{IpAddr, SocketAddr, SocketAddrV6};
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod dns_journal;
+
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
@@ -19,6 +22,40 @@ mod other;
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub use other::*;
 
+#[cfg(target_os = "macos")]
+mod network_watch;
+#[cfg(target_os = "macos")]
+pub use network_watch::NetworkWatch;
+
+#[cfg(not(target_os = "macos"))]
+#[derive(Default)]
+pub struct NetworkWatch {}
+
+#[cfg(not(target_os = "macos"))]
+impl NetworkWatch {
+    pub fn changed(&mut self) -> bool {
+        false
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn process_alive(pid: u32) -> bool {
+    unsafe extern "C" {
+        fn kill(pid: i32, signal: i32) -> i32;
+    }
+    let Ok(pid) = i32::try_from(pid) else { return false };
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: a positive PID and signal zero only query existence and permission.
+    (unsafe { kill(pid, 0) == 0 }) || std::io::Error::last_os_error().kind() == std::io::ErrorKind::PermissionDenied
+}
+
+#[cfg(not(unix))]
+pub(crate) fn process_alive(_pid: u32) -> bool {
+    true
+}
+
 /// Réseau par lequel sort le poste.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Network {
@@ -28,7 +65,7 @@ pub struct Network {
     pub dns: Vec<IpAddr>,
     pub scope_id: u32,
     /// Domaine local annoncé par le réseau (DHCP), s'il y en a un.
-    pub domain: Option<String>,
+    pub domains: Vec<String>,
     /// Nom montré à l'utilisateur (« Wi-Fi »), sans adresse.
     pub label: String,
 }

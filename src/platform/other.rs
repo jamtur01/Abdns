@@ -20,7 +20,11 @@ pub fn admin_gid() -> Option<u32> {
     })
 }
 
-pub fn network() -> Option<Network> {
+pub fn network(_config: &Config) -> Option<Network> {
+    None
+}
+
+pub fn system_dns_uses_relay(_config: &Config, _interface: &str) -> Option<bool> {
     None
 }
 
@@ -33,8 +37,8 @@ pub fn keep_system_dns(_config: &Config) -> Result<()> {
     Ok(())
 }
 
-pub fn notify(title: &str, body: &str) {
-    logbook::log(&format!("notification: {title} — {body}"));
+pub fn notify(title: &str, _body: &str) {
+    logbook::log(&format!("notification: {title}"));
 }
 
 /// `abdns logs` : journal de systemd.

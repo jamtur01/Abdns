@@ -32,12 +32,62 @@ pub fn log(message: &str) {
     eprintln!("{} {message}", date(now()));
 }
 
-pub fn clear_name(path: &Path, network: &str, name: &str) {
-    if fs::metadata(path).is_ok_and(|m| m.len() > CLEAR_LOG_MAX) {
-        fs::rename(path, path.with_extension("log.1")).ok();
+#[cfg(unix)]
+fn private_file(file: &fs::File) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let permissions = file.metadata()?.permissions();
+    if permissions.mode() & 0o777 != 0o600 {
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
     }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn private_file(_file: &fs::File) -> std::io::Result<()> {
+    Ok(())
+}
+
+pub(crate) fn restrict_existing_log(path: &Path) -> std::io::Result<()> {
+    match OpenOptions::new().append(true).open(path) {
+        Ok(file) => private_file(&file),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+pub fn prepare_clear_log(path: &Path) -> anyhow::Result<()> {
+    use anyhow::Context;
+
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).with_context(|| format!("cannot create {}", parent.display()))?;
+    }
+    for path in [path.to_path_buf(), path.with_extension("log.1")] {
+        restrict_existing_log(&path).with_context(|| format!("cannot restrict {}", path.display()))?;
+    }
+    Ok(())
+}
+
+fn append_clear(path: &Path, line: &str) -> std::io::Result<()> {
+    if fs::metadata(path).is_ok_and(|m| m.len() > CLEAR_LOG_MAX) {
+        restrict_existing_log(path)?;
+        fs::rename(path, path.with_extension("log.1"))?;
+    }
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    private_file(&file)?;
+    file.write_all(line.as_bytes())
+}
+
+pub fn clear_name(path: &Path, network: &str, name: &str) {
     let line = format!("{} {network} {name}\n", date(now()));
-    if let Err(error) = OpenOptions::new().create(true).append(true).open(path).and_then(|mut f| f.write_all(line.as_bytes())) {
+    if let Err(error) = append_clear(path, &line) {
         log(&format!("{}: {error}", path.display()));
     }
 }

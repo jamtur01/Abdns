@@ -39,7 +39,7 @@ in
     environment.systemPackages = [ package ];
     # Rotation à 1 Mio, 3 générations compressées.
     environment.etc."newsyslog.d/abdns.conf".text = ''
-      ${logDir}/abdns.log 644 3 1024 * Z
+      ${logDir}/abdns.log 600 3 1024 * Z
     '';
     launchd.daemons.abdns.serviceConfig = {
       ProgramArguments = [ "${package}/bin/abdnsd" "--config" cfg.configFile ];

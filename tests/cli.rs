@@ -117,7 +117,7 @@ fn commands_that_need_the_service_say_so_when_it_is_not_running() {
     // `status` essaie aussi le fichier d'état avant d'abandonner.
     let out = run(&config, &["status"], "");
     assert!(!out.status.success());
-    assert!(text(&out.stderr).contains("unreadable too"), "{}", text(&out.stderr));
+    assert!(out.stdout.is_empty());
 }
 
 #[test]
@@ -136,7 +136,11 @@ fn status_falls_back_to_the_state_file_in_both_formats() {
     std::fs::create_dir_all(dir.path("state")).unwrap();
     std::fs::write(
         dir.path("state/status.json"),
-        r#"{"mode":"encrypted","forced":"auto","answering_server":"Mullvad","servers":[{"name":"Mullvad","up":true},{"name":"Cloudflare","up":false}],"clear_names":0,"checked":"2026-11-02 18:00:00 UTC"}"#,
+        serde_json::json!({
+            "pid": std::process::id(), "mode": "encrypted", "forced": "auto", "answering_server": "Mullvad",
+            "servers": [{"name":"Mullvad","up":true},{"name":"Cloudflare","up":false}], "clear_names": 0,
+        })
+        .to_string(),
     )
     .unwrap();
     let human = run(&config, &["status"], "");

@@ -28,7 +28,7 @@ const NETWORK_TIMEOUT: Duration = Duration::from_secs(2);
 #[derive(Default, Clone)]
 pub struct Lan {
     pub servers: Vec<SocketAddr>,
-    pub domain: Option<String>,
+    pub domains: Vec<String>,
     pub label: String,
     pub local_mode: bool,
 }
@@ -87,7 +87,7 @@ impl Shared {
     fn route(&self, query: &[u8]) -> Route {
         let lan = self.lan.read().map(|l| l.clone()).unwrap_or_default();
         let Some(name) = dns::question(query) else { return Route::Unavailable };
-        if dns::is_local(&name, lan.domain.as_deref()) {
+        if dns::is_local(&name, None) || lan.domains.iter().any(|domain| dns::is_local(&name, Some(domain))) {
             return if lan.servers.is_empty() { Route::Unavailable } else { Route::Network(lan, None) };
         }
         if lan.local_mode && !lan.servers.is_empty() {
@@ -253,8 +253,12 @@ mod tests {
         let shared = Shared::new(Resolver::new(&config).unwrap(), config.clear_log.clone());
         shared.lan.write().unwrap().local_mode = local_mode;
         if lan {
-            *shared.lan.write().unwrap() =
-                Lan { servers: vec![SocketAddr::from(([192, 168, 1, 1], 53))], domain: Some("home".into()), local_mode, ..Lan::default() };
+            *shared.lan.write().unwrap() = Lan {
+                servers: vec![SocketAddr::from(([192, 168, 1, 1], 53))],
+                domains: vec!["home".into(), "office.example".into()],
+                local_mode,
+                ..Lan::default()
+            };
         }
         shared
     }
@@ -273,6 +277,7 @@ mod tests {
         assert_eq!(network(encrypted.route(&dns::query(1, "example.com", 1))), None);
         assert_eq!(network(encrypted.route(&dns::query(1, "12.1.168.192.in-addr.arpa", 12))), lan);
         assert_eq!(network(encrypted.route(&dns::query(1, "nas.home", 1))), lan);
+        assert_eq!(network(encrypted.route(&dns::query(1, "nas.office.example", 1))), lan);
         assert!(encrypted.clear.lock().unwrap().names.is_empty());
 
         let local = shared(true, true);
@@ -346,12 +351,24 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn local_mode_relays_to_the_network_dns_and_reports_only_foreign_names() {
         let shared = shared(true, false);
-        *shared.lan.write().unwrap() =
-            Lan { servers: vec![fake_network_dns(false)], domain: Some("home".into()), local_mode: true, ..Lan::default() };
+        *shared.lan.write().unwrap() = Lan {
+            servers: vec![fake_network_dns(false)],
+            domains: vec!["home".into(), "office.example".into()],
+            local_mode: true,
+            ..Lan::default()
+        };
         let log = std::env::temp_dir().join(format!("abdns-clear-{}.log", std::process::id()));
+        use std::os::unix::fs::PermissionsExt;
+        let rotated = log.with_extension("log.1");
+        std::fs::write(&rotated, "").unwrap();
+        std::fs::set_permissions(&rotated, std::fs::Permissions::from_mode(0o644)).unwrap();
+        logbook::prepare_clear_log(&log).unwrap();
+        assert_eq!(std::fs::metadata(&rotated).unwrap().permissions().mode() & 0o777, 0o600);
+        std::fs::remove_file(rotated).unwrap();
         shared.clear.lock().unwrap().path.clone_from(&log);
         let listen = SocketAddr::from(([127, 0, 0, 1], free_udp_port()));
         start(&[listen], &shared).unwrap();
@@ -376,6 +393,7 @@ mod tests {
         ask(4, "overflow.example");
         assert_eq!(shared.clear.lock().unwrap().omitted, 1);
         let names = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(std::fs::metadata(&log).unwrap().permissions().mode() & 0o777, 0o600);
         std::fs::remove_file(&log).unwrap();
         assert!(names.lines().any(|line| line.ends_with(" example.com")));
         assert!(names.lines().any(|line| line.ends_with(" overflow.example")));

@@ -38,7 +38,7 @@ applications ──► abdns (127.0.0.1:53) ──DoH──► serveur 1 (votre 
 | Nom du réseau local (`nas.lan`, `imprimante.local`, `box.home.arpa`, domaine DHCP, recherche inverse d'une adresse privée comme 192.168.x.x) | Envoyé au DNS du réseau s'il est connu. Sinon, la requête échoue localement. Ces noms sont exclus des rapports |
 | Échec DNSSEC (SERVFAIL de votre résolveur) | Reste une erreur : jamais une raison de passer en clair |
 | Le fichier de configuration change | Vérifié environ toutes les 5 s. Un fichier invalide est signalé et l'ancienne configuration reste en service |
-| abdns s'arrête normalement | Le service rétablit les réglages qu'il a modifiés et signale les erreurs de restauration |
+| abdns s'arrête normalement | Le service rétablit les réglages qu'il a modifiés et signale les erreurs. Les réglages sauvegardés survivent à un redémarrage du service |
 
 ### Les portails captifs, pas à pas
 
@@ -163,7 +163,7 @@ Le tableau complet des clés est dans le [README anglais](README.md#configuratio
 ## Utilisation
 
 ```sh
-abdns status                  # mode, serveurs (● celui qui répond), réseau, domaines envoyés en clair
+abdns status                  # état du service, couverture de l’interface active, mode et serveurs
 abdns test                    # interroge chaque serveur maintenant, avec son temps de réponse
 abdns check                   # vérifie le fichier de configuration, comme sshd -t
 abdns mode local              # impose le DNS du réseau (portail récalcitrant)
@@ -174,7 +174,7 @@ abdns logs -f                 # suit le journal du service
 abdns --json status           # sortie pour les scripts
 ```
 
-Pages de manuel : `man abdns`, `man abdnsd`. Autocomplétion : `abdns completions zsh|bash|fish` (installée d'office par Homebrew et Nix). Le journal des requêtes en clair se trouve par défaut dans `/var/log/abdns/clear.log`. Le journal du service signale les erreurs d'écriture. Les notifications peuvent omettre des noms lors d'un pic de requêtes.
+Pages de manuel : `man abdns`, `man abdnsd`. Autocomplétion : `abdns completions zsh|bash|fish` (installée d'office par Homebrew et Nix). Le journal des requêtes en clair se trouve par défaut dans `/var/log/abdns/clear.log`. Seul le propriétaire lit le journal en clair et son archive. Le journal du service signale les erreurs d’écriture sans lister les noms demandés. Les notifications peuvent omettre des noms lors d'un pic de requêtes.
 
 Les notifications passent par `osascript` : autoriser **Éditeur de script** dans Réglages › Notifications. Sous Linux, elles passent par `notify-send`, dans la session graphique de l'utilisateur connecté.
 

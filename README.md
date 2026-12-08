@@ -38,7 +38,7 @@ applications ──► abdns (127.0.0.1:53) ──DoH──► server 1 (your re
 | Name of the local network (`nas.lan`, `printer.local`, `router.home.arpa`, DHCP domain, reverse lookup of a private address such as 192.168.x.x) | Sent to the network resolver when available. Otherwise the query fails locally. These names are excluded from reports |
 | DNSSEC failure (SERVFAIL from your resolver) | Stays an error: never a reason to switch to clear |
 | The configuration file changes | Checked roughly every 5 s. Invalid changes are reported and the previous configuration stays active |
-| abdns stops normally | The daemon restores the settings it changed and reports restoration errors |
+| abdns stops normally | The daemon restores the settings it changed and reports restoration errors. Saved settings survive a daemon restart |
 
 ### Captive portals, step by step
 
@@ -172,7 +172,7 @@ Google and Cloudflare are only well-known examples. Privacy-respecting fallbacks
 ## Usage
 
 ```sh
-abdns status                  # mode, servers (● answering), network, names sent in clear
+abdns status                  # daemon status, active interface coverage, mode and resolvers
 abdns test                    # query every server now, with its response time
 abdns check                   # validate the configuration file, like sshd -t
 abdns mode local              # force the network DNS (stubborn captive portal)
@@ -183,7 +183,7 @@ abdns logs -f                 # follow the service log
 abdns --json status           # machine-readable output
 ```
 
-Manual pages: `man abdns`, `man abdnsd`. Shell completion: `abdns completions zsh|bash|fish` (installed automatically by Homebrew and Nix). The plaintext query log defaults to `/var/log/abdns/clear.log`. If writing fails, the service log reports the error. Notification summaries can omit names during bursts.
+Manual pages: `man abdns`, `man abdnsd`. Shell completion: `abdns completions zsh|bash|fish` (installed automatically by Homebrew and Nix). The plaintext query log defaults to `/var/log/abdns/clear.log`. The active and rotated plaintext logs are owner-readable. The service log reports write errors and notification titles without listing queried names. Notification summaries can omit names during bursts.
 
 Notifications are shown through `osascript`: allow **Script Editor** in System Settings › Notifications. On Linux they go through `notify-send`, in the graphical session of the logged-in user.
 

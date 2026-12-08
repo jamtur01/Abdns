@@ -43,10 +43,19 @@ pub fn socket_path(config: &Config) -> PathBuf {
     config.state_dir.join("control.sock")
 }
 
-fn status(config: &Config) -> Result<Value> {
+pub fn status(config: &Config) -> Result<Value> {
     let path = guard::state_file(config);
-    let text = std::fs::read_to_string(&path).with_context(|| format!("cannot read {}", path.display()))?;
-    Ok(serde_json::from_str(&text)?)
+    let file = std::fs::File::open(&path).with_context(|| format!("cannot read {}; is abdnsd running?", path.display()))?;
+    let modified = file.metadata()?.modified()?;
+    if modified.elapsed().map_or(true, |age| age > Duration::from_secs(60)) {
+        bail!("abdnsd status is stale; is abdnsd running?");
+    }
+    let status: Value = serde_json::from_reader(file)?;
+    let pid = status["pid"].as_u64().and_then(|pid| u32::try_from(pid).ok());
+    if !pid.is_some_and(platform::process_alive) {
+        bail!("abdnsd is not running");
+    }
+    Ok(status)
 }
 
 fn set_mode(config: &Config, mode: &str) -> Result<Value> {
