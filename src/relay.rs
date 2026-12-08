@@ -346,12 +346,20 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn local_mode_relays_to_the_network_dns_and_reports_only_foreign_names() {
         let shared = shared(true, false);
         *shared.lan.write().unwrap() =
             Lan { servers: vec![fake_network_dns(false)], domain: Some("home".into()), local_mode: true, ..Lan::default() };
         let log = std::env::temp_dir().join(format!("abdns-clear-{}.log", std::process::id()));
+        use std::os::unix::fs::PermissionsExt;
+        let rotated = log.with_extension("log.1");
+        std::fs::write(&rotated, "").unwrap();
+        std::fs::set_permissions(&rotated, std::fs::Permissions::from_mode(0o644)).unwrap();
+        logbook::prepare_clear_log(&log).unwrap();
+        assert_eq!(std::fs::metadata(&rotated).unwrap().permissions().mode() & 0o777, 0o600);
+        std::fs::remove_file(rotated).unwrap();
         shared.clear.lock().unwrap().path.clone_from(&log);
         let listen = SocketAddr::from(([127, 0, 0, 1], free_udp_port()));
         start(&[listen], &shared).unwrap();
@@ -376,6 +384,7 @@ mod tests {
         ask(4, "overflow.example");
         assert_eq!(shared.clear.lock().unwrap().omitted, 1);
         let names = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(std::fs::metadata(&log).unwrap().permissions().mode() & 0o777, 0o600);
         std::fs::remove_file(&log).unwrap();
         assert!(names.lines().any(|line| line.ends_with(" example.com")));
         assert!(names.lines().any(|line| line.ends_with(" overflow.example")));

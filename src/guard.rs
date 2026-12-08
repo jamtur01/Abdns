@@ -231,7 +231,7 @@ impl Guard {
         if self.limiter.allow(now) {
             platform::notify(title, body);
         } else {
-            logbook::log(&format!("notification held back: {title} — {body}"));
+            logbook::log(&format!("notification held back: {title}"));
         }
     }
 
@@ -467,9 +467,7 @@ impl Guard {
             next.state_dir.clone_from(&self.config.state_dir);
         }
         let resolver = Arc::new(Resolver::new(&next)?);
-        if let Some(parent) = next.clear_log.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent)?;
-        }
+        logbook::prepare_clear_log(&next.clear_log)?;
         let services_changed = next.network_services != self.config.network_services;
         if !next.local_fallback && self.force() == Force::Auto {
             self.go_encrypted(now);

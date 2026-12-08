@@ -183,7 +183,7 @@ abdns logs -f                 # follow the service log
 abdns --json status           # machine-readable output
 ```
 
-Manual pages: `man abdns`, `man abdnsd`. Shell completion: `abdns completions zsh|bash|fish` (installed automatically by Homebrew and Nix). The plaintext query log defaults to `/var/log/abdns/clear.log`. If writing fails, the service log reports the error. Notification summaries can omit names during bursts.
+Manual pages: `man abdns`, `man abdnsd`. Shell completion: `abdns completions zsh|bash|fish` (installed automatically by Homebrew and Nix). The plaintext query log defaults to `/var/log/abdns/clear.log`. The active and rotated plaintext logs are owner-readable. The service log reports write errors and notification titles without listing queried names. Notification summaries can omit names during bursts.
 
 Notifications are shown through `osascript`: allow **Script Editor** in System Settings › Notifications. On Linux they go through `notify-send`, in the graphical session of the logged-in user.
 

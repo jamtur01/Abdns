@@ -33,8 +33,8 @@ pub fn keep_system_dns(_config: &Config) -> Result<()> {
     Ok(())
 }
 
-pub fn notify(title: &str, body: &str) {
-    logbook::log(&format!("notification: {title} — {body}"));
+pub fn notify(title: &str, _body: &str) {
+    logbook::log(&format!("notification: {title}"));
 }
 
 /// `abdns logs` : journal de systemd.

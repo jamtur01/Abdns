@@ -416,7 +416,7 @@ fn as_session_user(program: &str, args: &[&str]) {
 }
 
 pub fn notify(title: &str, body: &str) {
-    logbook::log(&format!("notification: {title} — {body}"));
+    logbook::log(&format!("notification: {title}"));
     let hint = format!("--hint=string:desktop-entry:{DESKTOP_ID}");
     as_session_user("notify-send", &["--app-name=abdns", &hint, "--", title, body]);
 }

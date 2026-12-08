@@ -174,7 +174,7 @@ abdns logs -f                 # suit le journal du service
 abdns --json status           # sortie pour les scripts
 ```
 
-Pages de manuel : `man abdns`, `man abdnsd`. Autocomplétion : `abdns completions zsh|bash|fish` (installée d'office par Homebrew et Nix). Le journal des requêtes en clair se trouve par défaut dans `/var/log/abdns/clear.log`. Le journal du service signale les erreurs d'écriture. Les notifications peuvent omettre des noms lors d'un pic de requêtes.
+Pages de manuel : `man abdns`, `man abdnsd`. Autocomplétion : `abdns completions zsh|bash|fish` (installée d'office par Homebrew et Nix). Le journal des requêtes en clair se trouve par défaut dans `/var/log/abdns/clear.log`. Seul le propriétaire lit le journal en clair et son archive. Le journal du service signale les erreurs d’écriture sans lister les noms demandés. Les notifications peuvent omettre des noms lors d'un pic de requêtes.
 
 Les notifications passent par `osascript` : autoriser **Éditeur de script** dans Réglages › Notifications. Sous Linux, elles passent par `notify-send`, dans la session graphique de l'utilisateur connecté.
 

@@ -33,8 +33,10 @@ fn run(config_path: &Path, system: bool) -> Result<()> {
     );
 
     std::fs::create_dir_all(&config.state_dir).with_context(|| format!("cannot create {}", config.state_dir.display()))?;
-    if let Some(parent) = config.clear_log.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).with_context(|| format!("cannot create {}", parent.display()))?;
+    logbook::prepare_clear_log(&config.clear_log)?;
+    #[cfg(target_os = "macos")]
+    if system {
+        platform::prepare_service_log()?;
     }
     let config = Arc::new(config);
     if system {

@@ -179,7 +179,7 @@ fn as_console_user(program: &str, args: &[&str]) {
 
 /// Titre et texte passés en arguments à osascript : aucun échappement à faire.
 pub fn notify(title: &str, body: &str) {
-    logbook::log(&format!("notification: {title} — {body}"));
+    logbook::log(&format!("notification: {title}"));
     as_console_user(
         "/usr/bin/osascript",
         &["-e", "on run argv", "-e", "display notification (item 2 of argv) with title (item 1 of argv)", "-e", "end run", title, body],
@@ -223,6 +223,23 @@ fn launchctl(args: &[&str]) -> bool {
 }
 
 /// Service launchd sans gestionnaire de paquets : abdnsd installé à côté d'abdns.
+pub fn prepare_service_log() -> Result<()> {
+    let entries = match std::fs::read_dir(LOG_DIR) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if entry.file_type()?.is_file() && (name == "abdns.log" || name.starts_with("abdns.log.")) {
+            logbook::restrict_existing_log(&entry.path()).with_context(|| format!("cannot restrict {}", entry.path().display()))?;
+        }
+    }
+    Ok(())
+}
+
 pub fn install(config: &Path) -> Result<()> {
     let program = std::env::current_exe()?.canonicalize()?.with_file_name("abdnsd");
     ensure!(program.exists(), "{} not found next to abdns", program.display());
@@ -230,7 +247,7 @@ pub fn install(config: &Path) -> Result<()> {
     std::fs::create_dir_all(LOG_DIR)?;
     std::fs::write(PLIST, plist(&program, &config)).with_context(|| format!("cannot write {PLIST} (run with sudo)"))?;
     // Rotation à 1 Mio, 3 générations compressées.
-    std::fs::write(NEWSYSLOG, format!("{LOG_DIR}/abdns.log 644 3 1024 * Z\n"))?;
+    std::fs::write(NEWSYSLOG, format!("{LOG_DIR}/abdns.log 600 3 1024 * Z\n"))?;
     launchctl(&["bootout", &format!("system/{LABEL}")]);
     ensure!(launchctl(&["bootstrap", "system", PLIST]), "launchctl bootstrap {PLIST} failed");
     Ok(())
