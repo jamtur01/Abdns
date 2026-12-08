@@ -4,6 +4,7 @@
 //! Deux programmes, comme `sshd` et `ssh` : `abdnsd`, le service (administrateur), et `abdns`,
 //! l'outil de l'utilisateur, qui le pilote par le canal de `control`.
 
+mod blocklist;
 pub mod config;
 pub mod control;
 pub mod dns;

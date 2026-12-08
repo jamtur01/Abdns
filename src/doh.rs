@@ -16,6 +16,7 @@ use reqwest::blocking::Client;
 use reqwest::header::{ACCEPT, CONTENT_TYPE};
 use reqwest::redirect::Policy;
 
+use crate::blocklist::Blocklist;
 use crate::config::{self, Config};
 use crate::{dns, logbook};
 
@@ -51,6 +52,7 @@ struct Entry {
 
 pub struct Resolver {
     upstreams: Vec<Upstream>,
+    blocklist: Blocklist,
     health: Mutex<Vec<Health>>,
     cache: Mutex<HashMap<Vec<u8>, Entry>>,
     /// Dernier serveur qui a répondu, `NONE` avant la première réponse.
@@ -91,7 +93,16 @@ impl Resolver {
             .map(|s| Ok(Upstream { name: s.name.clone(), url: s.full_url()?, client: client(s)? }))
             .collect::<Result<Vec<_>>>()?;
         let health = Mutex::new(vec![Health::default(); upstreams.len()]);
-        Ok(Self { upstreams, health, cache: Mutex::new(HashMap::new()), last: AtomicUsize::new(NONE) })
+        let blocklist = Blocklist::read(config.blocklist_file.as_deref())?;
+        Ok(Self { upstreams, blocklist, health, cache: Mutex::new(HashMap::new()), last: AtomicUsize::new(NONE) })
+    }
+
+    pub(crate) fn blocks(&self, name: &str) -> bool {
+        self.blocklist.blocks(name)
+    }
+
+    pub(crate) fn blocked_suffixes(&self) -> usize {
+        self.blocklist.len()
     }
 
     pub fn name(&self, index: usize) -> &str {

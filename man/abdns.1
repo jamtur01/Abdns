@@ -25,11 +25,12 @@ Readable by every user.
 Query every server now and print its response time. Exits with status 1 if one fails.
 .TP
 .BR mode " " auto | encrypted | local
-Force a mode. \fBencrypted\fR disables plaintext fallback for ordinary names; \fBlocal\fR uses
-network DNS for them; \fBauto\fR lets abdnsd decide. Administrators only.
+Select a mode. \fBlocal\fR requests up to five minutes of network DNS for portal login.
+A network change or an explicit mode change ends the session. \fBencrypted\fR disables
+automatic portal fallback. \fBauto\fR uses the daemon configuration. Administrators only.
 .TP
 .B reload
-Request a configuration and token reload. abdnsd checks the configuration file approximately every 5 seconds.
+Request a configuration, token, and local blocklist reload. abdnsd checks the configuration file approximately every 5 seconds.
 Listener and state directory changes require a restart.
 Administrators only.
 .TP

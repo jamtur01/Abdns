@@ -113,11 +113,19 @@ pub fn query(id: u16, name: &str, qtype: u16) -> Vec<u8> {
 
 /// Réponse SERVFAIL à une requête : même identifiant, même question.
 pub fn servfail(query: &[u8]) -> Option<Vec<u8>> {
+    error_reply(query, SERVFAIL)
+}
+
+pub(crate) fn blocked(query: &[u8]) -> Option<Vec<u8>> {
+    error_reply(query, NXDOMAIN)
+}
+
+fn error_reply(query: &[u8], rcode: u8) -> Option<Vec<u8>> {
     let header = query.get(..HEADER)?;
     let end = (u16::from_be_bytes([header[4], header[5]]) > 0).then(|| skip_name(query, HEADER).map(|p| p + 4)).flatten();
     let mut reply = header.to_vec();
     reply[2] = 0x80 | (header[2] & 0x79); // QR, opcode et RD repris
-    reply[3] = 0x80 | SERVFAIL; // RA
+    reply[3] = 0x80 | rcode; // RA
     let question = match end {
         Some(end) if end <= query.len() => &query[HEADER..end],
         _ => &[][..],
