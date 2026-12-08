@@ -98,7 +98,8 @@ fn stalled_upstreams_return_servfail_within_client_timeout() {
     )
     .unwrap();
     let _service = start(&config, &dir.path("service.log"));
-    wait_for(5, || dir.path("state/control.sock").exists().then_some(())).expect("the relay is listening");
+    let control = dir.path("state/control.sock");
+    wait_for(5, || control.exists().then_some(())).expect("the relay is listening");
 
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
@@ -149,6 +150,8 @@ fn service_lifecycle() {
     assert_eq!(tested_json.status.code(), Some(1));
     let results: serde_json::Value = serde_json::from_slice(&tested_json.stdout).expect("JSON test results");
     assert_eq!(results[0]["ok"], false);
+    let error = results[0]["error"].as_str().expect("transport stage in diagnostics");
+    assert!(error.contains("TCP") && !error.contains("127.0.0.1"), "{error}");
     assert!(String::from_utf8_lossy(&tested.stdout).contains("✗ dead"), "{}", String::from_utf8_lossy(&tested.stdout));
 
     // 4. La demande de portail ne peut pas laisser un mode local persistant.

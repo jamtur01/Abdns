@@ -5,7 +5,9 @@
 //! passent directement au suivant, et la garde le réessaie à chaque contrôle.
 
 use std::collections::HashMap;
-use std::io::Read;
+use std::error::Error;
+use std::io::ErrorKind::{ConnectionRefused, HostUnreachable, NetworkUnreachable};
+use std::io::{self, Read};
 use std::net::SocketAddr;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -77,6 +79,27 @@ fn client(server: &config::Server) -> Result<Client> {
     builder.build().with_context(|| format!("{}: cannot build the HTTPS client", server.name))
 }
 
+fn request_failure(error: reqwest::Error, elapsed: Duration) -> anyhow::Error {
+    let connecting = error.is_connect();
+    let mut stage = if connecting { "TCP/TLS setup" } else { "HTTPS before response headers" };
+    let connect_failures = [ConnectionRefused, NetworkUnreachable, HostUnreachable];
+    let mut next_cause = error.source();
+    while let Some(cause) = next_cause {
+        let io_error = cause.downcast_ref::<io::Error>();
+        let inner = io_error.and_then(io::Error::get_ref);
+        next_cause = inner.map(|error| error as &dyn Error).or_else(|| cause.source());
+        if cause.is::<rustls::Error>() {
+            stage = "TLS handshake";
+            break;
+        }
+        if connecting && io_error.is_some_and(|error| connect_failures.contains(&error.kind())) {
+            stage = "TCP connection";
+        }
+    }
+    let outcome = if error.is_timeout() { "timed out" } else { "failed" };
+    anyhow::anyhow!("{stage} {outcome} after {} ms", elapsed.as_millis())
+}
+
 /// Même réponse, identifiant de la requête du client.
 fn with_id(mut reply: Vec<u8>, query: &[u8]) -> Vec<u8> {
     reply[..2].copy_from_slice(&query[..2]);
@@ -127,6 +150,7 @@ impl Resolver {
         // Identifiant 0 (RFC 8484, §4.1) : mieux mis en cache par les serveurs.
         let mut body = query.to_vec();
         body[..2].fill(0);
+        let started = Instant::now();
         let response = upstream
             .client
             .post(&upstream.url)
@@ -135,7 +159,7 @@ impl Resolver {
             .header(ACCEPT, MEDIA_TYPE)
             .body(body)
             .send()
-            .map_err(|e| anyhow::anyhow!("{}", e.without_url()))?;
+            .map_err(|error| request_failure(error, started.elapsed()))?;
         ensure!(response.status().is_success(), "HTTP {}", response.status().as_u16());
         let is_dns = response
             .headers()
@@ -144,10 +168,11 @@ impl Resolver {
             .is_some_and(|v| v.split(';').next().is_some_and(|mime| mime.trim().eq_ignore_ascii_case(MEDIA_TYPE)));
         ensure!(is_dns, "unexpected DoH content type");
         let mut reply = Vec::new();
-        response
-            .take(MAX_DNS_MESSAGE + 1)
-            .read_to_end(&mut reply)
-            .map_err(|error| anyhow::anyhow!("cannot read DoH response body ({:?})", error.kind()))?;
+        response.take(MAX_DNS_MESSAGE + 1).read_to_end(&mut reply).map_err(|error| {
+            let elapsed = started.elapsed().as_millis();
+            let kind = error.kind();
+            anyhow::anyhow!("HTTPS response body failed after {elapsed} ms ({kind:?})")
+        })?;
         ensure!(reply.len() as u64 <= MAX_DNS_MESSAGE && dns::valid_response(query, &reply, 0), "invalid DNS answer");
         Ok(reply)
     }
@@ -231,7 +256,8 @@ impl Resolver {
                 break;
             }
             // Laisser du temps à un serveur de secours si le premier ne répond pas.
-            let timeout = if upstreams.peek().is_some() { remaining.min(QUERY_TIMEOUT / 2) } else { remaining };
+            let backup = upstreams.peek().is_some();
+            let timeout = if backup { remaining.min(QUERY_TIMEOUT / 2) } else { remaining };
             match self.exchange(index, query, timeout) {
                 Ok(reply) => {
                     self.succeeded(index);
@@ -294,7 +320,8 @@ impl Resolver {
                     let query = &query;
                     scope.spawn(move || {
                         let started = std::time::Instant::now();
-                        let reply = self.exchange(index, query, REQUEST_TIMEOUT).map_err(|e| format!("{e:#}"))?;
+                        let reply = self.exchange(index, query, REQUEST_TIMEOUT);
+                        let reply = reply.map_err(|e| format!("{e:#}"))?;
                         match dns::rcode(&reply) {
                             Some(0 | dns::NXDOMAIN) => Ok(started.elapsed()),
                             rcode => Err(format!("rcode {rcode:?}")),
