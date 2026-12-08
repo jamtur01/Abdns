@@ -3,23 +3,30 @@
 # chaud par abdns : `initialSettings` ne sert qu'à le créer s'il n'existe pas.
 # Les jetons ne sont pas gérés ici (ils finiraient lisibles par tous dans le magasin Nix) :
 # `sudo abdns token` les range dans le token_file du serveur.
-self: { config, lib, pkgs, ... }:
-let
-  cfg = config.services.abdns;
-  package = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
-  logDir = "/var/log/abdns";
-  initialFile = (pkgs.formats.toml { }).generate "abdns.toml" cfg.initialSettings;
-in
 {
+  config,
+  lib,
+  pkgs,
+  ...
+}: let
+  cfg = config.services.abdns;
+  package = pkgs.callPackage ./package.nix {};
+  logDir = "/var/log/abdns";
+  logFile = "${logDir}/abdns.log";
+  initialFile = (pkgs.formats.toml {}).generate "abdns.toml" cfg.initialSettings;
+in {
   options.services.abdns = {
     enable = lib.mkEnableOption "abdns, encrypted DNS for this Mac";
     configFile = lib.mkOption {
-      type = lib.types.str;
+      type = lib.types.addCheck lib.types.str (lib.hasPrefix "/");
       default = "/etc/abdns/config.toml";
-      description = "Editable configuration file, reloaded by abdns whenever it changes.";
+      description = ''
+        Absolute path to an editable configuration file. Pass a custom path to
+        the CLI with `abdns --config FILE`.
+      '';
     };
     initialSettings = lib.mkOption {
-      type = lib.types.nullOr (pkgs.formats.toml { }).type;
+      type = lib.types.nullOr (pkgs.formats.toml {}).type;
       default = null;
       example = lib.literalExpression ''
         {
@@ -36,26 +43,44 @@ in
   };
 
   config = lib.mkIf cfg.enable {
-    environment.systemPackages = [ package ];
+    environment.systemPackages = [package];
     # Rotation à 1 Mio, 3 générations compressées.
     environment.etc."newsyslog.d/abdns.conf".text = ''
-      ${logDir}/abdns.log 644 3 1024 * Z
+      ${logFile} 600 3 1024 * Z
     '';
     launchd.daemons.abdns.serviceConfig = {
-      ProgramArguments = [ "${package}/bin/abdnsd" "--config" cfg.configFile ];
+      ProgramArguments = ["${package}/bin/abdnsd" "--config" cfg.configFile];
       RunAtLoad = true;
       KeepAlive = true;
       ThrottleInterval = 30;
-      StandardOutPath = "${logDir}/abdns.log";
-      StandardErrorPath = "${logDir}/abdns.log";
+      StandardOutPath = logFile;
+      StandardErrorPath = logFile;
     };
-    system.activationScripts.postActivation.text = ''
-      mkdir -p ${logDir}
-    '' + lib.optionalString (cfg.initialSettings != null) ''
-      if [ ! -e ${lib.escapeShellArg cfg.configFile} ]; then
-        install -d -m 755 "$(dirname ${lib.escapeShellArg cfg.configFile})"
-        install -m 644 ${initialFile} ${lib.escapeShellArg cfg.configFile}
-      fi
-    '';
+    system.activationScripts.launchd.text = lib.mkBefore (''
+        mkdir -p -- ${lib.escapeShellArg logDir}
+        if [[ ! -e ${lib.escapeShellArg logFile} && ! -L ${lib.escapeShellArg logFile} ]]; then
+          (umask 077; set -o noclobber; : > ${lib.escapeShellArg logFile})
+        fi
+        for abdnsLog in ${lib.escapeShellArg logFile} ${lib.escapeShellArg logFile}.*; do
+          if [[ -f "$abdnsLog" && ! -L "$abdnsLog" ]]; then
+            chmod 0600 -- "$abdnsLog"
+          fi
+        done
+      ''
+      + lib.optionalString (cfg.initialSettings != null) ''
+        (
+          set -euo pipefail
+          configFile=${lib.escapeShellArg cfg.configFile}
+          if [[ ! -e "$configFile" && ! -L "$configFile" ]]; then
+            mkdir -p -- "$(dirname -- "$configFile")"
+            stagedConfig=$(mktemp -- "$configFile.XXXXXX")
+            trap 'rm -f -- "$stagedConfig"' EXIT
+            install -m 644 -- ${initialFile} "$stagedConfig"
+            if ! ln -T -- "$stagedConfig" "$configFile"; then
+              [[ -e "$configFile" || -L "$configFile" ]]
+            fi
+          fi
+        )
+      '');
   };
 }
