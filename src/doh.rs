@@ -9,7 +9,7 @@ use std::io::Read;
 use std::net::SocketAddr;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use reqwest::blocking::Client;
@@ -21,6 +21,7 @@ use crate::config::{self, Config};
 use crate::{dns, logbook};
 
 const MEDIA_TYPE: &str = "application/dns-message";
+const QUERY_TIMEOUT: Duration = Duration::from_millis(1750);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const DOWN_FIRST: u64 = 30;
@@ -121,7 +122,7 @@ impl Resolver {
         self.upstreams.iter().zip(health).map(|(u, h)| (u.name.clone(), h.down_until <= now)).collect()
     }
 
-    fn exchange(&self, index: usize, query: &[u8]) -> Result<Vec<u8>> {
+    fn exchange(&self, index: usize, query: &[u8], timeout: Duration) -> Result<Vec<u8>> {
         let upstream = &self.upstreams[index];
         // Identifiant 0 (RFC 8484, §4.1) : mieux mis en cache par les serveurs.
         let mut body = query.to_vec();
@@ -129,6 +130,7 @@ impl Resolver {
         let response = upstream
             .client
             .post(&upstream.url)
+            .timeout(timeout)
             .header(CONTENT_TYPE, MEDIA_TYPE)
             .header(ACCEPT, MEDIA_TYPE)
             .body(body)
@@ -217,12 +219,20 @@ impl Resolver {
     /// Réponse chiffrée à une requête, ou `None` si aucun serveur ne répond et que le cache
     /// n'a rien, même périmé.
     pub fn resolve(&self, query: &[u8]) -> Option<Vec<u8>> {
+        let deadline = Instant::now() + QUERY_TIMEOUT;
         let key = dns::cache_key(query);
         if let Some(reply) = key.as_deref().and_then(|k| self.cached(k, false)) {
             return Some(with_id(reply, query));
         }
-        for index in self.order() {
-            match self.exchange(index, query) {
+        let mut upstreams = self.order().into_iter().peekable();
+        while let Some(index) = upstreams.next() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            // Laisser du temps à un serveur de secours si le premier ne répond pas.
+            let timeout = if upstreams.peek().is_some() { remaining.min(QUERY_TIMEOUT / 2) } else { remaining };
+            match self.exchange(index, query, timeout) {
                 Ok(reply) => {
                     self.succeeded(index);
                     if let Some(key) = key {
@@ -246,7 +256,7 @@ impl Resolver {
                 .map(|index| {
                     let query = &query;
                     scope.spawn(move || {
-                        let reply = self.exchange(index, query)?;
+                        let reply = self.exchange(index, query, REQUEST_TIMEOUT)?;
                         Ok(matches!(dns::rcode(&reply), Some(0 | dns::NXDOMAIN)))
                     })
                 })
@@ -284,7 +294,7 @@ impl Resolver {
                     let query = &query;
                     scope.spawn(move || {
                         let started = std::time::Instant::now();
-                        let reply = self.exchange(index, query).map_err(|e| format!("{e:#}"))?;
+                        let reply = self.exchange(index, query, REQUEST_TIMEOUT).map_err(|e| format!("{e:#}"))?;
                         match dns::rcode(&reply) {
                             Some(0 | dns::NXDOMAIN) => Ok(started.elapsed()),
                             rcode => Err(format!("rcode {rcode:?}")),

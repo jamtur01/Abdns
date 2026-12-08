@@ -76,6 +76,39 @@ fn log(path: &Path) -> String {
 }
 
 #[test]
+fn stalled_upstreams_return_servfail_within_client_timeout() {
+    let dir = Dir::new("doh-deadline");
+    let port = free_port();
+    let config = dir.path("config.toml");
+    // TCP connects but neither listener completes TLS.
+    let first = TcpListener::bind("127.0.0.1:0").unwrap();
+    let second = TcpListener::bind("127.0.0.1:0").unwrap();
+    std::fs::write(
+        &config,
+        format!(
+            "listen = [\"127.0.0.1:{port}\"]\nlocal_fallback = false\n\
+             state_dir = {:?}\nclear_log = {:?}\n\
+             [[server]]\nname = \"first\"\nurl = \"https://{}/first\"\n\
+             [[server]]\nname = \"second\"\nurl = \"https://{}/second\"\n",
+            dir.path("state"),
+            dir.path("clear.log"),
+            first.local_addr().unwrap(),
+            second.local_addr().unwrap(),
+        ),
+    )
+    .unwrap();
+    let _service = start(&config, &dir.path("service.log"));
+    wait_for(5, || dir.path("state/control.sock").exists().then_some(())).expect("the relay is listening");
+
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    socket.send_to(&query(0x1234, "deadline.test"), ("127.0.0.1", port)).unwrap();
+    let mut reply = [0; 512];
+    let size = socket.recv(&mut reply).expect("the relay responds before the client times out");
+    assert_eq!((reply_id(&reply[..size]), rcode(&reply[..size])), (0x1234, 2));
+}
+
+#[test]
 fn service_lifecycle() {
     let dir = Dir::new("service");
     let port = free_port();
