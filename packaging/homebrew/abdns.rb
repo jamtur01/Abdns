@@ -1,11 +1,8 @@
-# Formule Homebrew : compile abdns depuis les sources d'une version publiée.
-# `url` et `sha256` sont mis à jour à chaque version.
+# Formule de développement. Une formule stable nécessite un tag publié et sa somme SHA-256.
 class Abdns < Formula
   desc "Encrypted DNS for your computer, with captive portal support"
   homepage "https://github.com/abnd-corp/Abdns"
   license "AGPL-3.0-only"
-  url "https://github.com/abnd-corp/Abdns/archive/refs/tags/v0.2.0.tar.gz"
-  sha256 "0000000000000000000000000000000000000000000000000000000000000000"
   head "https://github.com/abnd-corp/Abdns.git", branch: "main"
 
   depends_on "rust" => :build
@@ -31,6 +28,7 @@ class Abdns < Formula
       Edit your servers in:
         #{etc}/abdns/config.toml
       then start the service (it needs root to listen on port 53 and set the system DNS):
+        sudo install -d /var/log/abdns
         sudo brew services start abdns
     EOS
   end
@@ -39,12 +37,13 @@ class Abdns < Formula
     run [opt_bin/"abdnsd", "--config", etc/"abdns/config.toml"]
     require_root true
     keep_alive true
+    throttle_interval 30
     log_path "/var/log/abdns/abdns.log"
     error_log_path "/var/log/abdns/abdns.log"
   end
 
   test do
-    assert_match version.to_s, shell_output("#{bin}/abdns version")
+    assert_match(/^abdns \d+\.\d+\.\d+/, shell_output("#{bin}/abdns version"))
     system bin/"abdns", "--config", pkgshare/"config.example.toml", "check"
   end
 end

@@ -12,9 +12,9 @@ abdns \- control abdnsd, the encrypted DNS client of this computer
 .B abdns
 talks to
 .BR abdnsd (8)
-over its local control socket. abdnsd sends every DNS query of the computer to your own
-DNS-over-HTTPS resolver first, then to encrypted fallbacks in the configured order, and uses the
-network's DNS only as a last resort, for example to sign in to a captive portal.
+over its local control socket. Ordinary queries use configured encrypted resolvers in
+preference order. Automatic plaintext fallback can use the network DNS for those queries
+when encrypted servers are unreachable. Local names use the network DNS in every mode.
 .SH COMMANDS
 .TP
 .B status
@@ -25,11 +25,12 @@ Readable by every user.
 Query every server now and print its response time. Exits with status 1 if one fails.
 .TP
 .BR mode " " auto | encrypted | local
-Force a mode. \fBencrypted\fR forbids the network DNS; \fBlocal\fR forces it (stubborn captive
-portal); \fBauto\fR lets abdnsd decide. Administrators only.
+Force a mode. \fBencrypted\fR disables plaintext fallback for ordinary names; \fBlocal\fR uses
+network DNS for them; \fBauto\fR lets abdnsd decide. Administrators only.
 .TP
 .B reload
-Read the configuration file again now. abdnsd also notices changes by itself within 5 seconds.
+Request a configuration and token reload. abdnsd checks the configuration file approximately every 5 seconds.
+Listener and state directory changes require a restart.
 Administrators only.
 .TP
 .B check
@@ -44,8 +45,8 @@ Store the secret path segment of a server's DoH URL, read from standard input, i
 \fBtoken_file\fR (mode 0600). Accepts the token alone or the full URL. As root.
 .TP
 .BR install " / " uninstall
-Install and start, or stop and remove, abdnsd as a launchd service when no package manager does
-it (macOS and Linux, as root). \fBuninstall\fR also restores the network DNS.
+Install and start, or stop and remove, abdnsd as a launchd or systemd service
+(macOS and Linux, as root). \fBuninstall\fR also restores the network DNS.
 .TP
 .BR completions " " bash | zsh | fish
 Print a shell completion script.
@@ -69,7 +70,7 @@ Configuration, see
 Current state, readable by every user.
 .TP
 .I /var/log/abdns/clear.log
-Every name sent in clear.
+Ordinary queries sent to network DNS during plaintext fallback.
 .SH EXIT STATUS
 0 on success, 1 on error, 2 on a usage error.
 .SH SEE ALSO

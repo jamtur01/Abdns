@@ -8,24 +8,23 @@ abdnsd \- encrypted DNS client of this computer, with captive portal support
 .RB [ \-\-no\-system ]
 .SH DESCRIPTION
 .B abdnsd
-listens on 127.0.0.1:53 and [::1]:53 and points the system DNS to itself. Every query goes over
-DNS-over-HTTPS (RFC 8484) to the configured servers, tried in order: a failing server is set
-aside for 30 seconds, up to 5 minutes, and checked again every 30 seconds. Answers are cached
-for their lifetime; when no server answers, the last known answer is served for up to one day
-(RFC 8767).
+listens on 127.0.0.1:53 and [::1]:53 by default and points the system DNS to itself.
+Ordinary cache misses go to the configured DNS-over-HTTPS servers in preference order.
+Servers in backoff are tried after healthy servers if needed. When no server returns a usable
+DNS message, Abdns can serve a cached answer up to one day after expiry.
 .PP
 Names of the local network (\fI.local\fR, \fI.lan\fR, \fI.home.arpa\fR, the DHCP domain,
-single-label names, reverse lookups of private addresses) always go to the network DNS and are
-never reported.
+single-label names, reverse lookups of private addresses) go to the network DNS if available
+and fail locally otherwise. They are excluded from plaintext reports.
 .PP
-When every server fails twice in a row while the network DNS answers \(em a captive portal, or a
-network blocking encrypted DNS \(em and \fBlocal_fallback\fR is true, abdnsd uses the network
-DNS, opens the portal sign-in page if there is one, reports the names sent in clear, and switches
-back as soon as an encrypted server answers. A DNSSEC failure never triggers this switch.
+When all DoH endpoints are unreachable on two consecutive checks and network DNS answers,
+\fBlocal_fallback\fR allows ordinary queries to use the network DNS. Abdns logs those
+transmissions and may open a detected HTTP captive portal. A DNS error from a reachable
+DoH server does not trigger this switch.
 .PP
-The configuration file is read again whenever it changes; an invalid file is reported and the
-previous configuration stays in use. When abdnsd stops or crashes, the system DNS is set back to
-the network's.
+The configuration is checked approximately every five seconds. An orderly shutdown
+restores the DNS settings the daemon changed. A sudden exit can leave system DNS pointing at
+the relay until it restarts or DNS is reset.
 .SH OPTIONS
 .TP
 .BI \-\-config " file"
@@ -44,7 +43,7 @@ TOML. Only \fB[[server]]\fR is required.
 Use the network DNS when no server answers (default \fBtrue\fR).
 .TP
 .B listen
-Addresses to listen on (default 127.0.0.1:53 and [::1]:53; restart to change).
+Addresses to listen on (default 127.0.0.1:53 and [::1]:53; restart to change). System mode requires port 53.
 .TP
 .B [[server]]
 \fBname\fR; \fBurl\fR, the DoH URL; \fBip\fR, required when the URL uses a host name, so that
@@ -55,7 +54,7 @@ content is appended to \fBurl\fR (which then ends with \fB/\fR).
 macOS network services whose DNS points to abdnsd (default \fB["Wi-Fi"]\fR). Ignored on Linux, where abdnsd takes over the physical interfaces the computer goes out by.
 .TP
 .BR state_dir ", " clear_log
-State directory (default \fI/var/run/abdns\fR) and log of names sent in clear (default
+State directory (requires a restart to change, default \fI/var/run/abdns\fR) and log of names sent in clear (default
 \fI/var/log/abdns/clear.log\fR).
 .SH EXAMPLE
 .nf
