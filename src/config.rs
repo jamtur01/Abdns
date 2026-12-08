@@ -22,6 +22,8 @@ pub struct Config {
     /// Dernier recours : le DNS du réseau quand aucun serveur chiffré ne répond (portails captifs).
     #[serde(default = "yes")]
     pub local_fallback: bool,
+    /// Liste facultative de suffixes bloqués sur le poste.
+    pub blocklist_file: Option<PathBuf>,
     /// État et consigne de mode.
     #[serde(default = "default_state_dir")]
     pub state_dir: PathBuf,
@@ -106,6 +108,11 @@ impl Server {
 }
 
 impl Config {
+    /// Vérifie la liste locale sans démarrer le relais.
+    pub fn check_blocklist(&self) -> Result<()> {
+        crate::blocklist::Blocklist::read(self.blocklist_file.as_deref()).map(drop)
+    }
+
     pub fn read(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
         Self::parse(&text).with_context(|| format!("invalid {}", path.display()))

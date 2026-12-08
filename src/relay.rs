@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result};
 
@@ -24,13 +24,30 @@ const MAX_ACTIVE: usize = 256;
 const MAX_PENDING: usize = 1000;
 const NETWORK_TIMEOUT: Duration = Duration::from_secs(2);
 
+#[derive(Clone, Copy)]
+pub struct PortalDeadline {
+    monotonic: Instant,
+    wall: SystemTime,
+}
+
+impl PortalDeadline {
+    pub fn after(duration: Duration) -> Self {
+        Self { monotonic: Instant::now() + duration, wall: SystemTime::now() + duration }
+    }
+
+    pub fn remaining(self) -> Duration {
+        // The wall clock also counts a suspend on platforms whose monotonic clock pauses.
+        self.monotonic.saturating_duration_since(Instant::now()).min(self.wall.duration_since(SystemTime::now()).unwrap_or_default())
+    }
+}
+
 /// Le réseau vu par le relais, tenu à jour par la garde.
 #[derive(Default, Clone)]
 pub struct Lan {
     pub servers: Vec<SocketAddr>,
     pub domains: Vec<String>,
     pub label: String,
-    pub local_mode: bool,
+    pub local_until: Option<PortalDeadline>,
 }
 
 pub struct Clear {
@@ -59,7 +76,6 @@ impl Drop for Slot {
 enum Route {
     Encrypted,
     Network(Lan, Option<String>),
-    Unavailable,
 }
 
 impl Shared {
@@ -84,14 +100,13 @@ impl Shared {
         Some(Slot(self.clone()))
     }
 
-    fn route(&self, query: &[u8]) -> Route {
+    fn route(&self, name: &str) -> Route {
         let lan = self.lan.read().map(|l| l.clone()).unwrap_or_default();
-        let Some(name) = dns::question(query) else { return Route::Unavailable };
-        if dns::is_local(&name, None) || lan.domains.iter().any(|domain| dns::is_local(&name, Some(domain))) {
-            return if lan.servers.is_empty() { Route::Unavailable } else { Route::Network(lan, None) };
+        if dns::is_local(name, None) || lan.domains.iter().any(|domain| dns::is_local(name, Some(domain))) {
+            return Route::Network(lan, None);
         }
-        if lan.local_mode && !lan.servers.is_empty() {
-            return Route::Network(lan, Some(name));
+        if lan.local_until.is_some_and(|until| !until.remaining().is_zero()) && !lan.servers.is_empty() {
+            return Route::Network(lan, Some(name.to_owned()));
         }
         Route::Encrypted
     }
@@ -108,8 +123,13 @@ impl Shared {
     }
 
     fn resolve(&self, query: &[u8], tcp: bool) -> Option<Vec<u8>> {
-        match self.route(query) {
-            Route::Encrypted => self.resolver().resolve(query),
+        let name = dns::question(query)?;
+        let resolver = self.resolver();
+        if resolver.blocks(&name) {
+            return dns::blocked(query);
+        }
+        match self.route(&name) {
+            Route::Encrypted => resolver.resolve(query),
             Route::Network(lan, name) => lan.servers.into_iter().find_map(|server| {
                 exchange_with(server, query, tcp, NETWORK_TIMEOUT, || {
                     if let Some(name) = &name {
@@ -118,7 +138,6 @@ impl Shared {
                 })
                 .ok()
             }),
-            Route::Unavailable => None,
         }
     }
 }
@@ -251,12 +270,13 @@ mod tests {
     fn shared(local_mode: bool, lan: bool) -> Arc<Shared> {
         let config = Config::parse(include_str!("../config.example.toml")).unwrap();
         let shared = Shared::new(Resolver::new(&config).unwrap(), config.clear_log.clone());
-        shared.lan.write().unwrap().local_mode = local_mode;
+        let local_until = local_mode.then(|| PortalDeadline::after(Duration::from_secs(300)));
+        shared.lan.write().unwrap().local_until = local_until;
         if lan {
             *shared.lan.write().unwrap() = Lan {
                 servers: vec![SocketAddr::from(([192, 168, 1, 1], 53))],
                 domains: vec!["home".into(), "office.example".into()],
-                local_mode,
+                local_until,
                 ..Lan::default()
             };
         }
@@ -265,7 +285,7 @@ mod tests {
 
     fn network(route: Route) -> Option<Vec<SocketAddr>> {
         match route {
-            Route::Encrypted | Route::Unavailable => None,
+            Route::Encrypted => None,
             Route::Network(lan, _) => Some(lan.servers),
         }
     }
@@ -274,23 +294,26 @@ mod tests {
     fn routing() {
         let lan = Some(vec![SocketAddr::from(([192, 168, 1, 1], 53))]);
         let encrypted = shared(false, true);
-        assert_eq!(network(encrypted.route(&dns::query(1, "example.com", 1))), None);
-        assert_eq!(network(encrypted.route(&dns::query(1, "12.1.168.192.in-addr.arpa", 12))), lan);
-        assert_eq!(network(encrypted.route(&dns::query(1, "nas.home", 1))), lan);
-        assert_eq!(network(encrypted.route(&dns::query(1, "nas.office.example", 1))), lan);
+        assert_eq!(network(encrypted.route("example.com")), None);
+        assert_eq!(network(encrypted.route("12.1.168.192.in-addr.arpa")), lan);
+        assert_eq!(network(encrypted.route("nas.home")), lan);
+        assert_eq!(network(encrypted.route("nas.office.example")), lan);
         assert!(encrypted.clear.lock().unwrap().names.is_empty());
 
         let local = shared(true, true);
-        assert_eq!(network(local.route(&dns::query(1, "example.com", 1))), lan);
-        assert_eq!(network(local.route(&dns::query(1, "printer.local", 1))), lan);
+        assert_eq!(network(local.route("example.com")), lan);
+        assert_eq!(network(local.route("printer.local")), lan);
+        local.lan.write().unwrap().local_until = Some(PortalDeadline::after(Duration::ZERO));
+        assert!(matches!(local.route("example.com"), Route::Encrypted));
+        assert_eq!(network(local.route("printer.local")), lan);
         assert!(local.clear.lock().unwrap().names.is_empty());
     }
 
     #[test]
     fn local_names_fail_closed_without_network_dns() {
         let shared = shared(true, false);
-        assert!(matches!(shared.route(&dns::query(1, "nas.lan", 1)), Route::Unavailable));
-        assert!(matches!(shared.route(&dns::query(1, "example.com", 1)), Route::Encrypted));
+        assert!(shared.resolve(&dns::query(1, "nas.lan", 1), false).is_none());
+        assert!(matches!(shared.route("example.com"), Route::Encrypted));
     }
 
     /// Faux DNS du réseau : répond à chaque requête UDP en la renvoyant avec le bit « réponse ».
@@ -358,7 +381,7 @@ mod tests {
         *shared.lan.write().unwrap() = Lan {
             servers: vec![fake_network_dns(false)],
             domains: vec!["home".into(), "office.example".into()],
-            local_mode: true,
+            local_until: Some(PortalDeadline::after(Duration::from_secs(300))),
             ..Lan::default()
         };
         let log = std::env::temp_dir().join(format!("abdns-clear-{}.log", std::process::id()));
@@ -370,6 +393,13 @@ mod tests {
         assert_eq!(std::fs::metadata(&rotated).unwrap().permissions().mode() & 0o777, 0o600);
         std::fs::remove_file(rotated).unwrap();
         shared.clear.lock().unwrap().path.clone_from(&log);
+        let blocklist = log.with_extension("blocklist");
+        std::fs::write(&blocklist, "blocked.example\n").unwrap();
+        let mut config = Config::parse(include_str!("../config.example.toml")).unwrap();
+        config.blocklist_file = Some(blocklist.clone());
+        *shared.resolver.write().unwrap() = Arc::new(Resolver::new(&config).unwrap());
+        std::fs::remove_file(blocklist).unwrap();
+
         let listen = SocketAddr::from(([127, 0, 0, 1], free_udp_port()));
         start(&[listen], &shared).unwrap();
 
@@ -381,23 +411,25 @@ mod tests {
             let n = client.recv(&mut buf).expect("the relay answers");
             assert_eq!(dns::id(&buf[..n]), Some(id));
             assert!(buf[2] & 0x80 != 0, "a response");
+            dns::rcode(&buf[..n])
         };
-        ask(1, "example.com");
-        ask(2, "nas.home");
-        ask(3, "printer.local");
+        assert_eq!(ask(1, "example.com"), Some(0));
+        assert_eq!(ask(2, "nas.home"), Some(0));
+        assert_eq!(ask(3, "printer.local"), Some(0));
+        assert_eq!(ask(5, "child.blocked.example"), Some(dns::NXDOMAIN));
         {
             let mut clear = shared.clear.lock().unwrap();
             assert_eq!(clear.names, vec!["example.com".to_owned()]);
             clear.names.resize(MAX_PENDING, "example.com".to_owned());
         }
-        ask(4, "overflow.example");
+        assert_eq!(ask(4, "overflow.example"), Some(0));
         assert_eq!(shared.clear.lock().unwrap().omitted, 1);
         let names = std::fs::read_to_string(&log).unwrap();
         assert_eq!(std::fs::metadata(&log).unwrap().permissions().mode() & 0o777, 0o600);
         std::fs::remove_file(&log).unwrap();
         assert!(names.lines().any(|line| line.ends_with(" example.com")));
         assert!(names.lines().any(|line| line.ends_with(" overflow.example")));
-        assert!(!names.contains("nas.home") && !names.contains("printer.local"));
+        assert!(!names.contains("nas.home") && !names.contains("printer.local") && !names.contains("blocked.example"));
     }
 
     #[test]

@@ -1,9 +1,8 @@
 //! La garde : choisit entre le DNS chiffré et le DNS du réseau, signale ce qui part en clair,
 //! ouvre la page d'un portail captif et recharge la configuration quand elle change.
 //!
-//! Bascule en clair seulement si tous les serveurs chiffrés échouent deux fois de suite alors
-//! que le DNS du réseau répond : c'est la signature d'un portail ou d'un réseau qui bloque le
-//! DNS chiffré. Retour au chiffré dès qu'il répond de nouveau.
+//! Après deux échecs DoH, une réponse de portail peut autoriser une session DNS temporaire.
+//! Un administrateur peut aussi demander une session manuelle, même si DoH répond.
 //!
 //! Notifications limitées : un changement de mode à la fois, les nouveaux domaines en clair au
 //! plus toutes les 5 min, un rappel toutes les 30 min, au plus 6 notifications par 10 min.
@@ -15,7 +14,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::json;
 
@@ -24,7 +23,7 @@ use crate::control::Signals;
 use crate::doh::Resolver;
 use crate::i18n::Text;
 use crate::platform::{self, Network};
-use crate::relay::{Lan, Shared, exchange};
+use crate::relay::{Lan, PortalDeadline, Shared, exchange};
 use crate::{dns, logbook};
 
 const NETWORK_EVERY: u64 = 5;
@@ -34,6 +33,7 @@ const LOCAL_CHECK_EVERY: u64 = 10;
 const FIRST_NAMES_AFTER: u64 = 60;
 const NAMES_EVERY: u64 = 300;
 const PORTAL_EVERY: u64 = 60;
+const PORTAL_SESSION: Duration = Duration::from_secs(300);
 const REMINDER_EVERY: u64 = 30 * 60;
 /// Secours utilisé depuis au moins une minute avant de le signaler.
 const FALLBACK_NOTICE_AFTER: u64 = 60;
@@ -86,12 +86,6 @@ pub fn probe_name() -> String {
     format!("abdns-{nanos:x}{:x}.example.org", COUNTER.fetch_add(1, Ordering::Relaxed))
 }
 
-/// Vrai si le serveur en clair répond (NOERROR ou NXDOMAIN) dans le délai.
-fn answers(server: SocketAddr, timeout: Duration) -> bool {
-    let query = dns::query(0x6764, &probe_name(), 1);
-    exchange(server, &query, false, timeout).is_ok_and(|r| matches!(dns::rcode(&r), Some(0 | dns::NXDOMAIN)))
-}
-
 /// Sans réponse HTTP exploitable, on ne conclut rien.
 fn portal(dns: &[SocketAddr]) -> Option<String> {
     let query = dns::query(0x7074, "captive.apple.com", 1);
@@ -106,7 +100,21 @@ fn portal(dns: &[SocketAddr]) -> Option<String> {
         stream.set_write_timeout(timeout)?;
         stream.write_all(b"GET /hotspot-detect.html HTTP/1.0\r\nHost: captive.apple.com\r\nUser-Agent: CaptiveNetworkSupport\r\n\r\n")?;
         let mut response = Vec::new();
-        stream.take(65_536).read_to_end(&mut response)?;
+        let mut buffer = [0; 2048];
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while response.len() < 65_536 {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            stream.set_read_timeout(Some(remaining))?;
+            let limit = buffer.len().min(65_536 - response.len());
+            let read = stream.read(&mut buffer[..limit])?;
+            if read == 0 {
+                break;
+            }
+            response.extend_from_slice(&buffer[..read]);
+        }
         Ok(String::from_utf8_lossy(&response).into_owned())
     };
     portal_destination(&fetch().ok()?)
@@ -167,6 +175,12 @@ impl Limiter {
     }
 }
 
+struct PortalSession {
+    deadline: PortalDeadline,
+    manual: bool,
+    saw_doh_outage: bool,
+}
+
 pub struct Guard {
     config: Arc<Config>,
     config_path: PathBuf,
@@ -188,7 +202,8 @@ pub struct Guard {
     next_report: u64,
     next_portal: u64,
     next_reminder: u64,
-    portal_opened: Option<String>,
+    portal_session: Option<PortalSession>,
+    portal_used: bool,
     fallback_since: Option<u64>,
     fallback_notified: bool,
     local_disabled_notified: bool,
@@ -223,7 +238,8 @@ impl Guard {
             next_report: 0,
             next_portal: 0,
             next_reminder: 0,
-            portal_opened: None,
+            portal_session: None,
+            portal_used: false,
             fallback_since: None,
             fallback_notified: false,
             local_disabled_notified: false,
@@ -232,7 +248,7 @@ impl Guard {
     }
 
     fn notify(&mut self, now: u64, title: &str, body: &str) {
-        if self.limiter.allow(now) {
+        if self.limiter.allow(now) && self.system {
             platform::notify(title, body);
         } else {
             logbook::log(&format!("notification held back: {title}"));
@@ -248,33 +264,51 @@ impl Guard {
     }
 
     fn force(&self) -> Force {
-        std::fs::read_to_string(force_file(&self.config)).ok().and_then(|t| Force::parse(&t)).unwrap_or(Force::Auto)
+        std::fs::read_to_string(force_file(&self.config))
+            .ok()
+            .and_then(|t| Force::parse(&t))
+            .filter(|force| *force != Force::Local)
+            .unwrap_or(Force::Auto)
     }
 
-    fn set_local_mode(&self, local: bool) {
-        if let Ok(mut mode) = self.shared.lan.write() {
-            mode.local_mode = local;
+    fn set_local_mode(&self, until: Option<PortalDeadline>) {
+        if let Ok(mut lan) = self.shared.lan.write() {
+            lan.local_until = until;
         }
     }
 
-    fn go_local(&mut self, now: u64, reason: &str) {
+    fn start_portal(&mut self, now: u64, manual: bool, reachable: bool, destination: String) {
+        let deadline = PortalDeadline::after(PORTAL_SESSION);
+        self.portal_session = Some(PortalSession { deadline, manual, saw_doh_outage: !reachable });
+        self.portal_used = true;
+        let reason = if manual { self.text.forced_local() } else { self.text.no_encrypted() };
+        self.go_local(now, &reason, deadline);
+        self.notify(now, &self.text.portal_title(), &self.text.portal_body());
+        if self.system
+            && let Err(error) = thread::Builder::new().spawn(move || platform::open(&destination))
+        {
+            logbook::log(&format!("cannot start portal browser: {error}"));
+        }
+    }
+
+    fn go_local(&mut self, now: u64, reason: &str, deadline: PortalDeadline) {
+        self.set_local_mode(Some(deadline));
         if self.local {
             return;
         }
-        self.set_local_mode(true);
         self.local = true;
         self.local_since = now;
         self.clear_total = 0;
         self.reported.clear();
         self.next_report = now + FIRST_NAMES_AFTER;
-        self.next_portal = now;
         self.next_reminder = now + REMINDER_EVERY;
         let body = self.text.clear_body(reason, &self.network_label());
         self.notify(now, &self.text.clear_title(), &body);
     }
 
     fn go_encrypted(&mut self, now: u64) {
-        self.set_local_mode(false);
+        self.set_local_mode(None);
+        self.portal_session = None;
         if !self.local {
             return;
         }
@@ -332,27 +366,23 @@ impl Guard {
         }
     }
 
-    fn check(&mut self, now: u64) {
+    fn check(&mut self, now: u64, manual_requested: bool) {
         let force = self.force();
         let network_dns = self.network_dns();
-        if force == Force::Encrypted || network_dns.is_empty() || (force == Force::Auto && !self.config.local_fallback) {
-            self.go_encrypted(now);
-        }
-
         let resolver = self.shared.resolver();
         let (reachable, answering) = resolver.probe(&probe_name());
         self.follow_servers(now, answering, &resolver);
-        match force {
-            Force::Encrypted => {}
-            Force::Local if !network_dns.is_empty() => self.go_local(now, &self.text.forced_local()),
-            Force::Local => logbook::log("local mode forced, but the network announces no DNS"),
-            Force::Auto if reachable => {
+
+        if !self.update_portal(now, &network_dns, reachable, manual_requested) {
+            if reachable {
                 self.failures = 0;
                 self.local_disabled_notified = false;
-                self.go_encrypted(now);
+                self.portal_used = false;
+            } else if force == Force::Auto {
+                self.check_local_fallback(now, &network_dns);
             }
-            Force::Auto => self.check_local_fallback(now, &network_dns),
         }
+
         let wait = if self.local {
             LOCAL_CHECK_EVERY
         } else if self.failures > 0 {
@@ -361,28 +391,47 @@ impl Guard {
             CHECK_EVERY
         };
         self.next_check = now + wait;
-        self.write_state(force, answering, &resolver);
+        let forced = if self.portal_session.as_ref().is_some_and(|portal| portal.manual) { Force::Local } else { force };
+        self.write_state(forced, answering, &resolver);
+    }
+
+    fn update_portal(&mut self, now: u64, network_dns: &[SocketAddr], reachable: bool, manual_requested: bool) -> bool {
+        if network_dns.is_empty() {
+            if manual_requested {
+                logbook::log("portal login requested, but the network announces no DNS");
+            }
+            self.go_encrypted(now);
+            return false;
+        }
+        if manual_requested {
+            self.start_portal(now, true, reachable, PORTAL_PROBE.to_owned());
+            return true;
+        }
+        let Some(session) = &mut self.portal_session else { return false };
+        if reachable && session.saw_doh_outage {
+            self.go_encrypted(now);
+            return false;
+        }
+        session.saw_doh_outage |= !reachable;
+        true
     }
 
     fn check_local_fallback(&mut self, now: u64, network_dns: &[SocketAddr]) {
         self.failures = self.failures.saturating_add(1);
-        if self.local {
+        if self.failures < FAILURES_BEFORE_LOCAL || self.portal_used || now < self.next_portal {
             return;
         }
-        logbook::log(&format!("encrypted DNS silent ({} in a row) on {}", self.failures, self.network_label()));
-        if self.failures < FAILURES_BEFORE_LOCAL {
-            return;
-        }
+        self.next_portal = now + PORTAL_EVERY;
         if !self.config.local_fallback {
             if !self.local_disabled_notified {
                 self.local_disabled_notified = true;
                 let body = self.text.local_disabled_body(&self.network_label());
                 self.notify(now, &self.text.no_encrypted(), &body);
             }
-        } else if network_dns.iter().copied().any(|s| answers(s, Duration::from_secs(2))) {
-            self.go_local(now, &self.text.no_encrypted());
-        } else if !network_dns.is_empty() {
-            logbook::log("the network DNS does not answer either: staying encrypted");
+            return;
+        }
+        if let Some(destination) = portal(network_dns) {
+            self.start_portal(now, false, false, destination);
         }
     }
 
@@ -403,12 +452,17 @@ impl Guard {
             "last_used_server": resolver.active().map(|i| resolver.name(i)),
             "servers": servers,
             "local_fallback": self.config.local_fallback,
+            "blocked_suffixes": resolver.blocked_suffixes(),
             "network": self.network.as_ref().map(|n| json!({
                 "name": n.label, "interface": n.interface, "gateway": n.gateway,
                 "dns": n.dns.iter().map(IpAddr::to_string).collect::<Vec<_>>(),
                 "domain": n.domains.first(), "domains": n.domains,
             })),
             "clear_since": self.local.then(|| logbook::date(self.local_since)),
+            "portal_remaining_seconds": self.portal_session.as_ref().map(|portal| {
+                let remaining = portal.deadline.remaining();
+                remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0)
+            }),
             "clear_names": self.clear_total,
             "checked": logbook::date(logbook::now()),
         });
@@ -426,7 +480,8 @@ impl Guard {
         self.go_encrypted(now);
         self.failures = 0;
         self.next_check = now;
-        self.portal_opened = None;
+        self.portal_used = false;
+        self.next_portal = now;
         let description = current.as_ref().map_or_else(|| "none".to_owned(), |n| format!("{} {} (DNS {:?})", n.label, n.key(), n.dns));
         logbook::log(&format!("network: {description}"));
         let lan = current
@@ -478,7 +533,7 @@ impl Guard {
         let resolver = Arc::new(Resolver::new(&next)?);
         logbook::prepare_clear_log(&next.clear_log)?;
         let services_changed = next.network_services != self.config.network_services;
-        if !next.local_fallback && self.force() == Force::Auto {
+        if !next.local_fallback && self.portal_session.as_ref().is_none_or(|portal| !portal.manual) {
             self.go_encrypted(now);
         }
         if let Ok(mut shared) = self.shared.resolver.write() {
@@ -511,14 +566,22 @@ impl Guard {
         if reload {
             self.next_network = now;
         }
-        if self.signals.check.swap(false, Ordering::SeqCst) {
+        let mode = self.signals.mode.lock().ok().and_then(|mut mode| mode.take());
+        if mode.is_some() {
+            self.next_check = now;
+        }
+        if mode == Some(Force::Auto)
+            || mode == Some(Force::Encrypted)
+            || self.portal_session.as_ref().is_some_and(|portal| portal.deadline.remaining().is_zero())
+        {
+            self.go_encrypted(now);
             self.next_check = now;
         }
         let association_changed = self.system && self.network_watch.changed();
         if association_changed || now >= self.next_network {
             self.next_network = now + NETWORK_EVERY;
             if association_changed {
-                self.set_local_mode(false);
+                self.set_local_mode(None);
             }
             self.set_network(platform::network(&self.config), now, association_changed);
             self.reload(now, reload);
@@ -534,7 +597,7 @@ impl Guard {
             }
         }
         if now >= self.next_check {
-            self.check(now);
+            self.check(now, mode == Some(Force::Local) && !association_changed);
         }
         if !self.local {
             return;
@@ -542,17 +605,6 @@ impl Guard {
         if now >= self.next_report {
             self.next_report = now + NAMES_EVERY;
             self.report_clear(now);
-        }
-        let key = self.network.as_ref().map(Network::key);
-        if now >= self.next_portal && self.portal_opened != key {
-            self.next_portal = now + PORTAL_EVERY;
-            if let Some(destination) = portal(&self.network_dns()) {
-                self.portal_opened = key;
-                self.notify(now, &self.text.portal_title(), &self.text.portal_body());
-                if let Err(error) = thread::Builder::new().spawn(move || platform::open(&destination)) {
-                    logbook::log(&format!("cannot start portal browser: {error}"));
-                }
-            }
         }
         if now >= self.next_reminder {
             self.next_reminder = now + REMINDER_EVERY;
@@ -650,25 +702,38 @@ mod tests {
             domains: Vec::new(),
         };
         guard.set_network(Some(network.clone()), 1, false);
-        guard.go_local(2, "test");
+        guard.start_portal(2, true, true, PORTAL_PROBE.to_owned());
         guard.failures = 2;
-        assert!(guard.shared.lan.read().unwrap().local_mode);
+        assert!(guard.shared.lan.read().unwrap().local_until.is_some());
         guard.set_network(Some(network), 3, true);
-        assert!(!guard.shared.lan.read().unwrap().local_mode);
+        assert!(guard.shared.lan.read().unwrap().local_until.is_none());
         assert!(!guard.local);
+        assert!(guard.portal_session.is_none());
         assert_eq!(guard.failures, 0);
+    }
+
+    #[test]
+    fn manual_login_can_start_with_doh_available_and_ends_after_doh_recovers() {
+        let mut guard = test_guard();
+        let dns = ["192.0.2.1:53".parse().unwrap()];
+        assert!(guard.update_portal(1, &dns, true, true));
+        assert!(guard.update_portal(2, &dns, true, false));
+        assert!(guard.update_portal(3, &dns, false, false));
+        assert!(!guard.update_portal(4, &dns, true, false));
+        assert!(guard.portal_session.is_none());
+        assert!(guard.shared.lan.read().unwrap().local_until.is_none());
     }
 
     #[test]
     fn reload_disables_auto_fallback_and_keeps_startup_paths() {
         let mut guard = test_guard();
-        guard.go_local(1, "test");
+        guard.go_local(1, "test", PortalDeadline::after(PORTAL_SESSION));
         let mut config = (*guard.config).clone();
         config.local_fallback = false;
         config.state_dir = "other-state".into();
         config.listen = vec!["127.0.0.1:12345".parse().unwrap()];
         guard.apply_config(config, 2).unwrap();
-        assert!(!guard.shared.lan.read().unwrap().local_mode);
+        assert!(guard.shared.lan.read().unwrap().local_until.is_none());
         assert!(!guard.config.local_fallback);
         assert_eq!(guard.config.listen[0].port(), 53);
         assert!(guard.config.state_dir.as_os_str().is_empty());

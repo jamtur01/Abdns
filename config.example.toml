@@ -8,9 +8,12 @@ language = "en"
 # Where the system sends its DNS queries.
 listen = ["127.0.0.1:53", "[::1]:53"]
 
-# Last resort for ordinary names: use the network's DNS when all DoH servers are unreachable.
+# For ordinary names, allow a timed DNS session when DoH is unreachable and a portal is detected.
 # Those transmissions are logged. Local names use network DNS in every mode. Needed to sign in to captive portals (train, hotel, airport Wi-Fi).
 local_fallback = true
+
+# Optional on-device blocklist, one ASCII domain suffix per line. Reload after editing.
+# blocklist_file = "/etc/abdns/blocklist.txt"
 
 # State (status, forced mode) and names sent in clear.
 state_dir = "/var/run/abdns"

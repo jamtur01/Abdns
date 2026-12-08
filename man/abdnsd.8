@@ -17,10 +17,11 @@ Names of the local network (\fI.local\fR, \fI.lan\fR, \fI.home.arpa\fR, the DHCP
 single-label names, reverse lookups of private addresses) go to the network DNS if available
 and fail locally otherwise. They are excluded from plaintext reports.
 .PP
-When all DoH endpoints are unreachable on two consecutive checks and network DNS answers,
-\fBlocal_fallback\fR allows ordinary queries to use the network DNS. Abdns logs those
-transmissions and may open a detected HTTP captive portal. A DNS error from a reachable
-DoH server does not trigger this switch.
+After two checks find all DoH endpoints unreachable, a detected HTTP portal can start
+a network DNS session for up to five minutes if \fBlocal_fallback\fR is enabled.
+A DNS error from a reachable DoH server does not trigger this switch.
+A manual session is also available through \fBabdns mode local\fR.
+The local blocklist applies before cache lookup and forwarding in every mode.
 .PP
 The configuration is checked approximately every five seconds. An orderly shutdown
 restores the DNS settings the daemon changed. A sudden exit can leave system DNS pointing at
@@ -40,7 +41,11 @@ TOML. Only \fB[[server]]\fR is required.
 \fB"en"\fR or \fB"fr"\fR, for notifications.
 .TP
 .B local_fallback
-Use the network DNS when no server answers (default \fBtrue\fR).
+Allow timed network DNS after detecting a captive portal (default \fBtrue\fR).
+.TP
+.B blocklist_file
+Optional path to a local blocklist, one ASCII domain suffix per line. Blank lines and
+comments beginning with # are allowed. Reload after editing.
 .TP
 .B listen
 Addresses to listen on (default 127.0.0.1:53 and [::1]:53; restart to change). System mode requires port 53.

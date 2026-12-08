@@ -118,11 +118,9 @@ fn service_lifecycle() {
     assert_eq!(results[0]["ok"], false);
     assert!(String::from_utf8_lossy(&tested.stdout).contains("✗ dead"), "{}", String::from_utf8_lossy(&tested.stdout));
 
-    // 4. Le mode forcé passe par la socket. « local » n'est pas affirmé sur le mode atteint : il
-    //    dépend de la présence d'un DNS du réseau sur la machine d'essai ; « encrypted » est
-    //    déterministe et ramène toujours au chiffré.
+    // 4. La demande de portail ne peut pas laisser un mode local persistant.
     assert!(run(&config, &["mode", "local"], "").status.success());
-    wait_for(15, || status(&config).filter(|s| s["forced"] == "local")).expect("forced local is seen");
+    assert!(!dir.path("state/mode").exists());
     assert!(run(&config, &["mode", "encrypted"], "").status.success());
     let forced = wait_for(15, || status(&config).filter(|s| s["forced"] == "encrypted")).expect("forced encrypted is seen");
     assert_eq!(forced["mode"], "encrypted");

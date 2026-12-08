@@ -15,7 +15,7 @@ It is written in Rust: a small service (`abdnsd`) and a command-line tool (`abdn
 - **Your resolver, not someone else's.** Point your computer at a self-hosted DoH resolver (Unbound, Knot Resolver, AdGuard Home, Pi-hole behind a DoH front…), even by IP address only.
 - **No censorship from public resolvers.** In several countries, large public resolvers now apply court-ordered blocking or leave: in France, Google, Cloudflare, Cisco OpenDNS and DNS4EU have been ordered to block sites, and Quad9 stops serving French users on 24 November 2026.
 - **Encrypted fallbacks, in your order.** If your resolver is down, the next server in your list answers, then the next. Servers are reached by IP address without a DNS bootstrap lookup. DoH endpoints must respond directly over HTTPS.
-- **Captive portal support.** When the encrypted resolvers are unreachable and network DNS answers, abdns can switch temporarily to the network resolver and open a detected portal in your browser.
+- **Captive portal support.** When the encrypted resolvers are unreachable and Abdns detects an HTTP captive portal, it opens the sign-in page and temporarily uses the network resolver.
 - **Plaintext logging.** During fallback, abdns logs ordinary queries sent to the network resolver. Notifications summarize new names. Local names and Abdns's own network probes are excluded.
 
 ## How it works
@@ -33,7 +33,7 @@ applications ──► abdns (127.0.0.1:53) ──DoH──► server 1 (your re
 | Server 1 is unreachable | Healthy servers are tried in configuration order, followed by servers in backoff if needed. Health checks retry all servers |
 | A fallback has been in use for 1 min | One notification ("Fallback server in use"), one more when server 1 is back |
 | No DoH server returns a usable DNS message but an answer is cached | The last known answer can be served for up to one day after expiry |
-| Every DoH server is unreachable on two consecutive checks **and** the network DNS answers (captive portal, DoH blocked) | Switches to the network DNS, notifies you once, opens the sign-in page if a portal is detected |
+| Every DoH server is unreachable on two consecutive checks **and** Abdns detects a portal (captive portal, DoH blocked) | Opens the sign-in page and allows ordinary queries to use network DNS for up to five minutes |
 | Encrypted DNS answers again | Switches back and tells you the duration and the number of distinct names tracked for notifications |
 | Name of the local network (`nas.lan`, `printer.local`, `router.home.arpa`, DHCP domain, reverse lookup of a private address such as 192.168.x.x) | Sent to the network resolver when available. Otherwise the query fails locally. These names are excluded from reports |
 | DNSSEC failure (SERVFAIL from your resolver) | Stays an error: never a reason to switch to clear |
@@ -43,11 +43,19 @@ applications ──► abdns (127.0.0.1:53) ──DoH──► server 1 (your re
 ### Captive portals, step by step
 
 1. You join the Wi-Fi of a train or hotel. Before you sign in, the network blocks every server in your list.
-2. After two failed DoH checks, abdns verifies that network DNS answers, then switches and sends a notification. Timing depends on detection and network timeouts.
+2. After two failed DoH checks, Abdns tries to verify a captive portal using the network resolver. A detected portal starts a plaintext DNS session for up to five minutes.
 3. It fetches Apple's HTTP test page. For recognized portal responses, it opens the HTTP(S) redirect target or the probe page in your browser.
 4. Once you are signed in, your encrypted servers become reachable again. Abdns checks roughly every 10 s in plaintext mode and reports when it switches back.
 
-Set `local_fallback = false` to disable automatic plaintext fallback for ordinary names and automatic portal opening. `abdns mode local` explicitly overrides that setting. Local names use the network DNS in every mode.
+If detection misses the portal or DoH works before sign-in, use `abdns mode local`
+to request a five-minute session and open the probe page. It requires an administrator
+and a network resolver. A network change ends the session. Use `abdns mode auto` or
+`abdns mode encrypted` to end it yourself. If DoH becomes reachable after an outage,
+Abdns ends the session early. After a timeout, automatic login waits for a new
+network or DoH recovery before opening another session.
+
+Set `local_fallback = false` to disable automatic portal sessions. A manual login
+remains available. Local names can still use network DNS in every mode.
 
 ### Notifications, kept to a minimum
 
@@ -160,7 +168,8 @@ url = "https://1.1.1.1/dns-query"
 | Key | Default | Meaning |
 |---|---|---|
 | `language` | `"en"` | Notifications in `en` or `fr` |
-| `local_fallback` | `true` | Use the network DNS when no server answers (captive portals) |
+| `local_fallback` | `true` | Allow a timed network DNS session after detecting a captive portal |
+| `blocklist_file` | — | Optional on-device suffix blocklist |
 | `listen` | `127.0.0.1:53`, `[::1]:53` | Listener addresses. Changes require a restart. System mode requires port 53 |
 | `server` | — | DoH servers, in order: `name`, `url`, `ip` (required if the URL uses a host name), `token_file` |
 | `network_services` | `["Wi-Fi"]` | macOS network services pointed to abdns (ignored on Linux: every physical interface the computer goes out by) |
@@ -169,13 +178,22 @@ url = "https://1.1.1.1/dns-query"
 
 Google and Cloudflare are only well-known examples. Privacy-respecting fallbacks with no logs and no filtering include [Mullvad DNS](https://mullvad.net/en/help/dns-over-https-and-dns-over-tls) (`https://dns.mullvad.net/dns-query`, `194.242.2.2`), [DNS.SB](https://dns.sb) (`https://doh.dns.sb/dns-query`, `185.222.222.222`) and [Digitale Gesellschaft](https://www.digitale-gesellschaft.ch/dns/) (`https://dns.digitale-gesellschaft.ch/dns-query`, `185.95.218.42`).
 
+### On-device blocking
+
+Set `blocklist_file = "/etc/abdns/blocklist.txt"` and list one ASCII domain
+suffix per line. The suffix `ads.example` blocks itself and its subdomains.
+Blank lines and `#` comments are allowed. Run `abdns reload` after editing the
+list. Blocked queries get a local NXDOMAIN before cache lookup or forwarding,
+including during portal login. Use the same filtering policy on each DoH
+upstream if you also rely on resolver-side filtering.
+
 ## Usage
 
 ```sh
 abdns status                  # daemon status, active interface coverage, mode and resolvers
 abdns test                    # query every server now, with its response time
 abdns check                   # validate the configuration file, like sshd -t
-abdns mode local              # force the network DNS (stubborn captive portal)
+abdns mode local              # request a five-minute captive-portal session
 abdns mode encrypted          # forbid plaintext fallback for ordinary names
 abdns mode auto               # back to automatic
 abdns reload                  # read the configuration again now
@@ -187,13 +205,21 @@ Manual pages: `man abdns`, `man abdnsd`. Shell completion: `abdns completions zs
 
 Notifications are shown through `osascript`: allow **Script Editor** in System Settings › Notifications. On Linux they go through `notify-send`, in the graphical session of the logged-in user.
 
+### macOS menu bar
+
+Run `make menu` with Xcode and XcodeGen to build the optional menu app, then open
+`target/menu/Build/Products/Release/AbdnsMenu.app`. The menu uses the same read-only
+status as the CLI. It shows the active interface, resolver, and whether DNS is
+encrypted, in plaintext, or outside Abdns coverage. Install and start the daemon
+separately.
+
 ## FAQ
 
 **How do I use my own DNS-over-HTTPS server on macOS with a fallback?**
 macOS encrypted DNS profiles accept a single server with no fallback. abdns sets the system DNS to a local client that tries your server first and your fallbacks next, in the order you write them.
 
 **Does encrypted DNS work behind a captive portal (SNCF Wi-Fi, hotel, airport)?**
-Abdns can fall back to network DNS when all encrypted endpoints are unreachable. It opens recognized HTTP portals and returns to DoH when an encrypted endpoint becomes reachable.
+Abdns opens recognized HTTP portals when DoH is unreachable. Use the manual session for a portal it cannot detect.
 
 **Which DNS resolvers are not censored in France?**
 Your own resolver, or no-log resolvers outside French jurisdiction such as Mullvad, DNS.SB or Digitale Gesellschaft. Google, Cloudflare, Cisco and DNS4EU apply French blocking orders, and Quad9 leaves France on 24 November 2026.
@@ -217,7 +243,7 @@ No. Homebrew, the release archive and `make install` work without it.
 
 - macOS and Linux for now; Windows is planned (`src/platform/`).
 - Linux: systemd-resolved is required. abdns takes over the physical interfaces (Ethernet, Wi-Fi) the computer goes out by, not VPNs, bridges or containers, which keep their own DNS. Abdns checks its settings roughly every 5 seconds.
-- In local mode, answers are not DNSSEC-validated, and a network that deliberately blocks encrypted DNS gets local mode. Notifications make it visible; `local_fallback = false` or `abdns mode encrypted` forbids it.
+- During a portal session, ordinary queries allowed by the local blocklist use network DNS. Those answers are outside the upstream resolver’s DNSSEC and filtering policy.
 - On macOS, network DNS discovery uses the IPv4 DHCP lease. On Linux, it uses the DHCP lease when available and the systemd-resolved link settings otherwise.
 - Browsers or apps with their own secure DNS setting, and iCloud Private Relay, bypass the system DNS. Set Firefox and Chrome secure DNS to "system".
 

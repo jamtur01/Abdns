@@ -15,7 +15,7 @@ Il est écrit en Rust : un petit service (`abdnsd`) et un outil en ligne de comm
 - **Votre résolveur, pas celui d'un autre.** Le poste interroge votre résolveur DoH auto-hébergé (Unbound, Knot Resolver, AdGuard Home, Pi-hole derrière un frontal DoH…), même joignable par sa seule adresse IP.
 - **Pas de censure des résolveurs publics.** Dans plusieurs pays, les grands résolveurs publics appliquent des blocages ordonnés par la justice ou se retirent : en France, Google, Cloudflare, Cisco OpenDNS et DNS4EU ont reçu des ordres de blocage, et Quad9 cesse de servir les utilisateurs français le 24 novembre 2026.
 - **Des secours chiffrés, dans votre ordre.** Si votre résolveur tombe, le serveur suivant de votre liste répond, puis le suivant. Les serveurs sont joints par adresse IP, sans requête DNS préalable. Les serveurs DoH doivent répondre directement en HTTPS.
-- **Prise en charge des portails captifs.** Lorsque les résolveurs chiffrés sont injoignables et que le DNS du réseau répond, abdns peut passer temporairement sur ce DNS et ouvrir un portail détecté dans le navigateur.
+- **Prise en charge des portails captifs.** Quand les résolveurs chiffrés sont injoignables et qu’Abdns détecte un portail HTTP, il ouvre sa page et utilise temporairement le DNS du réseau.
 - **Journal des requêtes en clair.** En mode de secours, abdns journalise les requêtes ordinaires envoyées au DNS du réseau. Les notifications résument les nouveaux noms. Les noms locaux et les propres sondes réseau d'abdns sont exclus.
 
 ## Fonctionnement
@@ -33,7 +33,7 @@ applications ──► abdns (127.0.0.1:53) ──DoH──► serveur 1 (votre 
 | Le serveur 1 est injoignable | Les serveurs disponibles sont essayés dans l'ordre de configuration, puis les serveurs mis de côté si nécessaire. Les contrôles interrogent tous les serveurs |
 | Un secours est utilisé depuis 1 min | Une notification (« Secours utilisé »), une autre au retour du serveur 1 |
 | Aucun serveur DoH ne renvoie de message DNS exploitable et une réponse est en cache | La dernière réponse connue peut être servie jusqu'à un jour après expiration |
-| Tous les serveurs DoH sont injoignables lors de deux contrôles consécutifs **et** le DNS du réseau répond (portail captif, DoH bloqué) | Bascule sur le DNS du réseau, une seule notification, ouverture de la page de connexion si un portail est détecté |
+| Tous les serveurs DoH sont injoignables lors de deux contrôles consécutifs **et** Abdns détecte un portail (portail captif, DoH bloqué) | Ouverture de la page et accès au DNS du réseau pour les requêtes ordinaires pendant cinq minutes au maximum |
 | Le DNS chiffré répond de nouveau | Retour au chiffré, avec la durée et le nombre de domaines distincts suivis pour les notifications |
 | Nom du réseau local (`nas.lan`, `imprimante.local`, `box.home.arpa`, domaine DHCP, recherche inverse d'une adresse privée comme 192.168.x.x) | Envoyé au DNS du réseau s'il est connu. Sinon, la requête échoue localement. Ces noms sont exclus des rapports |
 | Échec DNSSEC (SERVFAIL de votre résolveur) | Reste une erreur : jamais une raison de passer en clair |
@@ -43,11 +43,20 @@ applications ──► abdns (127.0.0.1:53) ──DoH──► serveur 1 (votre 
 ### Les portails captifs, pas à pas
 
 1. Vous rejoignez le Wi-Fi d'un train ou d'un hôtel. Avant la connexion, le réseau bloque tous les serveurs de votre liste.
-2. Après deux contrôles DoH infructueux, abdns vérifie que le DNS du réseau répond, puis bascule et vous prévient. Le délai dépend de la détection et du réseau.
+2. Après deux contrôles DoH infructueux, Abdns recherche un portail avec le DNS du réseau. Un portail détecté déclenche une session DNS en clair de cinq minutes au maximum.
 3. Il charge la page d'essai HTTP d'Apple. Si la réponse correspond à un portail reconnu, abdns ouvre la cible HTTP(S) de la redirection ou la page d'essai dans le navigateur.
 4. Une fois connecté, vos serveurs chiffrés redeviennent joignables. Abdns les contrôle environ toutes les 10 s en mode local et vous prévient au retour au chiffré.
 
-`local_fallback = false` désactive le secours automatique en clair pour les noms ordinaires et l'ouverture automatique des portails. `abdns mode local` permet de forcer ce secours. Les noms locaux utilisent le DNS du réseau dans tous les modes.
+Si la détection échoue ou que le DoH répond avant la connexion, utilisez
+`abdns mode local` pour demander une session de cinq minutes et ouvrir la page
+d’essai. Cette commande exige les droits d’administration et un résolveur réseau.
+Un changement de réseau met fin à la session. Utilisez `abdns mode auto` ou
+`abdns mode encrypted` pour y mettre fin. Le retour du DoH après une panne
+termine la session plus tôt. Après expiration, l’ouverture automatique attend
+un changement de réseau ou le retour du DoH.
+
+`local_fallback = false` désactive les sessions automatiques. Une connexion
+manuelle reste possible. Le DNS du réseau reste utilisé pour les noms locaux.
 
 ### Des notifications limitées
 
@@ -160,13 +169,23 @@ url = "https://1.1.1.1/dns-query"
 
 Le tableau complet des clés est dans le [README anglais](README.md#configuration). Google et Cloudflare ne sont que des exemples connus ; parmi les secours sans journaux ni filtre : [Mullvad DNS](https://mullvad.net/fr/help/dns-over-https-and-dns-over-tls) (`https://dns.mullvad.net/dns-query`, `194.242.2.2`), [DNS.SB](https://dns.sb) (`https://doh.dns.sb/dns-query`, `185.222.222.222`) et [Digitale Gesellschaft](https://www.digitale-gesellschaft.ch/dns/) (`https://dns.digitale-gesellschaft.ch/dns-query`, `185.95.218.42`).
 
+### Blocage local
+
+Réglez `blocklist_file = "/etc/abdns/blocklist.txt"` avec un suffixe de domaine
+ASCII par ligne. Le suffixe `ads.example` bloque aussi ses sous-domaines.
+Les lignes vides et les commentaires `#` sont acceptés. Lancez
+`abdns reload` après une modification. Une requête bloquée reçoit un NXDOMAIN
+local avant la consultation du cache ou l’envoi réseau, même pendant une session
+de portail. Appliquez la même politique à chaque serveur DoH si vous utilisez
+aussi le filtrage côté résolveur.
+
 ## Utilisation
 
 ```sh
 abdns status                  # état du service, couverture de l’interface active, mode et serveurs
 abdns test                    # interroge chaque serveur maintenant, avec son temps de réponse
 abdns check                   # vérifie le fichier de configuration, comme sshd -t
-abdns mode local              # impose le DNS du réseau (portail récalcitrant)
+abdns mode local              # demande une session de portail de cinq minutes
 abdns mode encrypted          # interdit le secours en clair pour les noms ordinaires
 abdns mode auto               # revient au choix automatique
 abdns reload                  # relit la configuration tout de suite
@@ -178,13 +197,21 @@ Pages de manuel : `man abdns`, `man abdnsd`. Autocomplétion : `abdns completion
 
 Les notifications passent par `osascript` : autoriser **Éditeur de script** dans Réglages › Notifications. Sous Linux, elles passent par `notify-send`, dans la session graphique de l'utilisateur connecté.
 
+### Barre des menus macOS
+
+Avec Xcode et XcodeGen, lancez `make menu` puis ouvrez
+`target/menu/Build/Products/Release/AbdnsMenu.app`. Le menu consulte le même état
+en lecture seule que la commande. Il indique l’interface active, le résolveur
+et si le DNS est chiffré, en clair ou hors de la couverture d’Abdns.
+Installez et démarrez le service séparément.
+
 ## Questions fréquentes
 
 **Comment utiliser mon propre serveur DNS-over-HTTPS sur macOS avec un secours ?**
 Les profils DNS chiffrés de macOS n'acceptent qu'un serveur, sans secours. abdns règle le DNS du système sur un client local qui essaie votre serveur d'abord, vos secours ensuite, dans l'ordre où vous les écrivez.
 
 **Le DNS chiffré fonctionne-t-il derrière un portail captif (Wi-Fi SNCF, hôtel, aéroport) ?**
-Abdns peut utiliser le DNS du réseau lorsque tous les serveurs chiffrés sont injoignables. Il ouvre les portails HTTP reconnus et revient au DoH dès qu'un serveur chiffré redevient joignable.
+Abdns ouvre les portails HTTP reconnus quand le DoH est injoignable. Utilisez la session manuelle pour un portail non détecté.
 
 **Quels résolveurs DNS ne sont pas censurés en France ?**
 Votre propre résolveur, ou des résolveurs sans journaux hors de la juridiction française comme Mullvad, DNS.SB ou Digitale Gesellschaft. Google, Cloudflare, Cisco et DNS4EU appliquent les ordres de blocage français, et Quad9 quitte la France le 24 novembre 2026.
@@ -208,7 +235,7 @@ Non. Homebrew, l'archive d'une version et `make install` fonctionnent sans.
 
 - macOS et Linux pour l'instant ; Windows est prévu (`src/platform/`).
 - Linux : systemd-resolved est nécessaire. abdns prend en charge les interfaces physiques (Ethernet, Wi-Fi) par lesquelles le poste sort, pas les VPN, ponts ni conteneurs, qui gardent leur DNS. Abdns vérifie ses réglages environ toutes les 5 secondes.
-- En mode local, les réponses ne sont pas vérifiées par DNSSEC, et un réseau qui bloque exprès le DNS chiffré obtient le mode local. Les notifications le montrent ; `local_fallback = false` ou `abdns mode encrypted` l'interdisent.
+- Pendant une session de portail, les requêtes ordinaires autorisées par la liste locale utilisent le DNS du réseau. Les réponses échappent au filtrage et à la validation DNSSEC du résolveur DoH.
 - Sur macOS, le DNS du réseau vient du bail DHCP IPv4. Sur Linux, abdns consulte le bail DHCP lorsqu'il est disponible, puis les réglages systemd-resolved de l'interface.
 - Les navigateurs ou applications réglés sur leur propre DNS sécurisé, et le Relais privé iCloud, contournent le DNS du système. Régler le DNS sécurisé de Firefox et Chrome sur « système ».
 

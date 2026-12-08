@@ -9,8 +9,8 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -36,7 +36,7 @@ pub enum Request {
 #[derive(Default)]
 pub struct Signals {
     pub reload: AtomicBool,
-    pub check: AtomicBool,
+    pub mode: Mutex<Option<Force>>,
 }
 
 pub fn socket_path(config: &Config) -> PathBuf {
@@ -58,16 +58,24 @@ pub fn status(config: &Config) -> Result<Value> {
     Ok(status)
 }
 
-fn set_mode(config: &Config, mode: &str) -> Result<Value> {
+fn set_mode(config: &Config, signals: &Signals, mode: &str) -> Result<Value> {
     let Some(force) = Force::parse(mode) else { bail!("unknown mode: {mode} (auto, encrypted, local)") };
+    let mut pending = signals.mode.lock().map_err(|_| anyhow::anyhow!("mode request lock"))?;
     let path = guard::force_file(config);
-    if force == Force::Auto {
-        if path.exists() {
-            std::fs::remove_file(&path)?;
+    match force {
+        Force::Auto => match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        },
+        Force::Encrypted => {
+            let temp = path.with_extension("tmp");
+            std::fs::write(&temp, mode)?;
+            std::fs::rename(temp, path)?;
         }
-    } else {
-        std::fs::write(&path, mode)?;
+        Force::Local => {}
     }
+    *pending = Some(force);
     Ok(json!({ "mode": mode }))
 }
 
@@ -90,11 +98,7 @@ fn test(shared: &Shared) -> Value {
 pub fn answer(request: Request, config: &Config, shared: &Shared, signals: &Signals) -> Result<Value> {
     match request {
         Request::Status => status(config),
-        Request::Mode { mode } => {
-            let reply = set_mode(config, &mode)?;
-            signals.check.store(true, Ordering::SeqCst);
-            Ok(reply)
-        }
+        Request::Mode { mode } => set_mode(config, signals, &mode),
         Request::Reload => {
             signals.reload.store(true, Ordering::SeqCst);
             Ok(json!({ "reload": "requested" }))

@@ -16,7 +16,7 @@ use serde_json::Value;
 const USAGE: &str = "Usage: abdns [--config FILE] [--json] <command>
   status                       mode, servers, network, names sent in clear
   test                         query every server now and show its response time
-  mode auto|encrypted|local    force a mode (administrators); auto by default
+  mode auto|encrypted|local    select automatic, encrypted, or temporary portal DNS (administrators); auto by default
   reload                       read the configuration again now (administrators)
   check                        validate the configuration file, like sshd -t
   logs [-f] [-n LINES]         show the service log (-f: follow)
@@ -87,6 +87,12 @@ fn print_status(lang: Lang, status: &Value) {
             if dns.is_empty() { "-".to_owned() } else { dns.join(", ") }
         );
     }
+    if let Some(count) = status["blocked_suffixes"].as_u64().filter(|count| *count > 0) {
+        println!("{:<12}{count}", say(lang, "Blocklist", "Blocages"));
+    }
+    if let Some(seconds) = status["portal_remaining_seconds"].as_u64() {
+        println!("{:<12}{} s", say(lang, "Portal", "Portail"), seconds);
+    }
     if let Some(since) = status["clear_since"].as_str() {
         println!("{:<12}{since}", say(lang, "In clear", "En clair"));
     }
@@ -108,6 +114,7 @@ fn print_test(results: &Value) {
 /// `abdns check` : la configuration se lit, et chaque jeton existe.
 fn check(path: &Path) -> Result<()> {
     let config = Config::read(path)?;
+    config.check_blocklist()?;
     let lang = config.language;
 
     let mut servers = Vec::new();
@@ -232,7 +239,14 @@ fn main() -> Result<()> {
             let config = read()?;
             guard::Force::parse(mode).with_context(|| format!("unknown mode: {mode} (auto, encrypted, local)"))?;
             ask(&config, &Request::Mode { mode: (*mode).to_owned() })?;
-            println!("{}", Text(config.language).mode_set(mode));
+            if *mode == "local" {
+                println!(
+                    "{}",
+                    say(config.language, "Portal login requested (up to 5 minutes)", "Connexion au portail demandée (5 minutes maximum)")
+                );
+            } else {
+                println!("{}", Text(config.language).mode_set(mode));
+            }
             Ok(())
         }
         ["reload"] => {
