@@ -91,39 +91,45 @@ fn print_status(lang: Lang, status: &Value) {
     println!("{:<12}{}", say(lang, "Checked", "Contrôle"), status["checked"].as_str().unwrap_or("-"));
 }
 
-fn print_test(results: &Value) -> bool {
-    let mut all_ok = true;
+fn print_test(results: &Value) {
     for server in results.as_array().into_iter().flatten() {
         let name = server["name"].as_str().unwrap_or("?");
         if server["ok"] == true {
             println!("✓ {name:<28}{:>6} ms", server["ms"]);
         } else {
-            all_ok = false;
             println!("✗ {name:<28}{}", server["error"].as_str().unwrap_or("error"));
         }
     }
-    all_ok
 }
 
 /// `abdns check` : la configuration se lit, et chaque jeton existe.
 fn check(path: &Path) -> Result<()> {
     let config = Config::read(path)?;
     let lang = config.language;
-    println!("{} {}", say(lang, "Configuration OK:", "Configuration valide :"), path.display());
+
+    let mut servers = Vec::new();
     for (index, server) in config.server.iter().enumerate() {
         let token = match &server.token_file {
             None => String::new(),
             Some(file) => match std::fs::metadata(file) {
-                Ok(_) => format!(" ({} {})", say(lang, "token", "jeton"), file.display()),
+                Ok(info) if info.is_file() => format!(" ({} {})", say(lang, "token", "jeton"), file.display()),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     bail!("{}: {} {}", server.name, say(lang, "missing token file", "fichier de jeton absent :"), file.display())
                 }
-                Err(_) => format!(" ({} {})", say(lang, "token, readable by root only:", "jeton, lisible par root seul :"), file.display()),
+                Ok(_) => bail!("{}: expected a token file at {}", server.name, file.display()),
+                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                    format!(" ({} {})", say(lang, "token metadata inaccessible:", "métadonnées du jeton inaccessibles :"), file.display())
+                }
+                Err(error) => return Err(error).with_context(|| format!("cannot check {}", file.display())),
             },
         };
-        println!("  {}. {}  {}{token}", index + 1, server.name, server.url.trim_end_matches('/'));
+        servers.push(format!("  {}. {}  {}{token}", index + 1, server.name, server.url.trim_end_matches('/')));
     }
     let fallback = if config.local_fallback { say(lang, "yes", "oui") } else { say(lang, "no", "non") };
+    println!("{} {}", say(lang, "Configuration OK:", "Configuration valide :"), path.display());
+    for server in servers {
+        println!("{server}");
+    }
     println!("  {}: {fallback}", say(lang, "local fallback", "dernier recours local"));
     Ok(())
 }
@@ -211,7 +217,10 @@ fn main() -> Result<()> {
             let results = ask(&config, &Request::Test)?;
             if json {
                 println!("{results:#}");
-            } else if !print_test(&results) {
+            } else {
+                print_test(&results);
+            }
+            if results.as_array().into_iter().flatten().any(|server| server["ok"] != true) {
                 std::process::exit(1);
             }
             Ok(())

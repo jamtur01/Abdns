@@ -65,6 +65,7 @@ fn check_refuses_invalid_configurations_with_the_reason() {
         ("local_fallback = true\n", "missing field `server`"),
         ("[[server]]\nname = \"a\"\nurl = \"https://dns.example.com/q\"\n", "ip is required"),
         ("[[server]]\nname = \"a\"\nurl = \"http://203.0.113.5/q\"\n", "https://"),
+        ("[[server]]\nname = \"a\"\nurl = \"https://127.0.0.1:abc/dns-query\"\n", "invalid DoH URL"),
         ("[[server]]\nname = \"a\"\nurl = \"https://203.0.113.5/q\"\nbogus = 1\n", "bogus"),
         ("[[server]]\nname = \"a\"\nurl = \"https://203.0.113.5/q\"\ntoken_file = \"/t\"\n", "must end with /"),
         ("not toml at all [", "invalid"),
