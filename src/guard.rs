@@ -305,14 +305,14 @@ impl Guard {
     fn check(&mut self, now: u64) {
         let force = self.force();
         let resolver = self.shared.resolver();
-        let answering = resolver.probe(&probe_name());
+        let (reachable, answering) = resolver.probe(&probe_name());
         self.follow_servers(now, answering, &resolver);
         let has_network_dns = !self.network_dns().is_empty();
         match force {
             Force::Encrypted => self.go_encrypted(now),
             Force::Local if has_network_dns => self.go_local(now, &self.text.forced_local()),
             Force::Local => logbook::log("local mode forced, but the network announces no DNS"),
-            Force::Auto if answering.is_some() => {
+            Force::Auto if reachable => {
                 self.failures = 0;
                 self.local_disabled_notified = false;
                 self.go_encrypted(now);
@@ -501,7 +501,7 @@ impl Guard {
 pub fn wait_encrypted(resolver: &Resolver, secs: u64) -> bool {
     let start = logbook::now();
     while logbook::now().saturating_sub(start) < secs {
-        if resolver.probe(&probe_name()).is_some() {
+        if resolver.probe(&probe_name()).0 {
             return true;
         }
         thread::sleep(Duration::from_secs(1));

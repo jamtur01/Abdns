@@ -5,6 +5,7 @@
 //! passent directement au suivant, et la garde le réessaie à chaque contrôle.
 
 use std::collections::HashMap;
+use std::io::Read;
 use std::net::SocketAddr;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -13,6 +14,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use reqwest::blocking::Client;
 use reqwest::header::{ACCEPT, CONTENT_TYPE};
+use reqwest::redirect::Policy;
 
 use crate::config::{self, Config};
 use crate::{dns, logbook};
@@ -26,6 +28,7 @@ const CACHE_MAX: usize = 20_000;
 /// Une réponse périmée sert encore jusqu'à un jour si aucun serveur ne répond.
 const STALE_FOR: u64 = 86_400;
 const STALE_TTL: u32 = 30;
+const MAX_DNS_MESSAGE: u64 = u16::MAX as u64;
 const NONE: usize = usize::MAX;
 
 struct Upstream {
@@ -61,12 +64,12 @@ fn client(server: &config::Server) -> Result<Client> {
         .pool_idle_timeout(Duration::from_secs(90))
         .tcp_keepalive(Duration::from_secs(30))
         .https_only(true)
-        .no_proxy();
-    if let (Some(ip), false) = (server.ip, server.host_is_ip()) {
-        // Nom du certificat gardé, adresse imposée : aucune résolution en clair.
-        let url = reqwest::Url::parse(&server.url).with_context(|| format!("{}: invalid url", server.name))?;
-        let host = url.host_str().context("url without host")?.to_owned();
-        builder = builder.resolve(&host, SocketAddr::new(ip, url.port_or_known_default().unwrap_or(443)));
+        .no_proxy()
+        .redirect(Policy::none())
+        .referer(false);
+    let url = server.endpoint()?;
+    if let (Some(ip), Some(host)) = (server.ip, url.domain()) {
+        builder = builder.resolve(host, SocketAddr::new(ip, url.port_or_known_default().unwrap_or(443)));
     }
     builder.build().with_context(|| format!("{}: cannot build the HTTPS client", server.name))
 }
@@ -121,18 +124,32 @@ impl Resolver {
             .send()
             .map_err(|e| anyhow::anyhow!("{}", e.without_url()))?;
         ensure!(response.status().is_success(), "HTTP {}", response.status().as_u16());
-        let reply = response.bytes().map_err(|e| anyhow::anyhow!("{}", e.without_url()))?.to_vec();
-        ensure!(reply.len() >= 12, "short answer");
+        let is_dns = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.split(';').next().is_some_and(|mime| mime.trim().eq_ignore_ascii_case(MEDIA_TYPE)));
+        ensure!(is_dns, "unexpected DoH content type");
+        let mut reply = Vec::new();
+        response
+            .take(MAX_DNS_MESSAGE + 1)
+            .read_to_end(&mut reply)
+            .map_err(|error| anyhow::anyhow!("cannot read DoH response body ({:?})", error.kind()))?;
+        ensure!(reply.len() as u64 <= MAX_DNS_MESSAGE && dns::valid_response(query, &reply, 0), "invalid DNS answer");
         Ok(reply)
     }
 
-    fn succeeded(&self, index: usize) {
+    fn mark_healthy(&self, index: usize) {
         if let Ok(mut health) = self.health.lock() {
             if health[index].failures > 0 {
                 logbook::log(&format!("{} answers again", self.name(index)));
             }
             health[index] = Health::default();
         }
+    }
+
+    fn succeeded(&self, index: usize) {
+        self.mark_healthy(index);
         self.last.store(index, Ordering::Relaxed);
     }
 
@@ -152,8 +169,9 @@ impl Resolver {
     fn order(&self) -> Vec<usize> {
         let now = logbook::now();
         let health = self.health.lock().map(|h| h.clone()).unwrap_or_default();
-        let up: Vec<usize> = (0..self.upstreams.len()).filter(|&i| health.get(i).is_none_or(|h| h.down_until <= now)).collect();
-        if up.is_empty() { (0..self.upstreams.len()).collect() } else { up }
+        let (mut up, down): (Vec<_>, Vec<_>) = (0..self.upstreams.len()).partition(|&i| health.get(i).is_none_or(|h| h.down_until <= now));
+        up.extend(down);
+        up
     }
 
     fn cached(&self, key: &[u8], stale: bool) -> Option<Vec<u8>> {
@@ -208,41 +226,41 @@ impl Resolver {
     }
 
     /// Contrôle de la garde : un nom jamais demandé, chaque serveur dans l'ordre, même mis de
-    /// côté (c'est ainsi qu'il revient). Rend le premier qui répond (NOERROR ou NXDOMAIN).
-    pub fn probe(&self, name: &str) -> Option<usize> {
+    /// côté. Indique si un serveur est joignable et lequel a donné la première réponse utile.
+    pub fn probe(&self, name: &str) -> (bool, Option<usize>) {
         let query = dns::query(0, name, 1);
         // Tous en parallèle : quelques secondes au plus, même quand aucun ne répond.
-        let results: Vec<Result<()>> = std::thread::scope(|scope| {
+        let results: Vec<Result<bool>> = std::thread::scope(|scope| {
             let probes: Vec<_> = (0..self.upstreams.len())
                 .map(|index| {
                     let query = &query;
                     scope.spawn(move || {
                         let reply = self.exchange(index, query)?;
-                        ensure!(matches!(dns::rcode(&reply), Some(0 | dns::NXDOMAIN)), "rcode {:?}", dns::rcode(&reply));
-                        Ok(())
+                        Ok(matches!(dns::rcode(&reply), Some(0 | dns::NXDOMAIN)))
                     })
                 })
                 .collect();
             probes.into_iter().map(|p| p.join().unwrap_or_else(|_| Err(anyhow::anyhow!("probe panicked")))).collect()
         });
+        self.observe_probes(&results)
+    }
+
+    fn observe_probes(&self, results: &[Result<bool>]) -> (bool, Option<usize>) {
         let mut first = None;
+        let mut reachable = false;
         for (index, result) in results.iter().enumerate() {
             match result {
-                Ok(()) => {
-                    if first.is_none() {
+                Ok(answers) => {
+                    self.mark_healthy(index);
+                    reachable = true;
+                    if *answers && first.is_none() {
                         first = Some(index);
-                    } else if let Ok(mut health) = self.health.lock() {
-                        health[index] = Health::default();
                     }
                 }
                 Err(error) => self.failed(index, error),
             }
         }
-        // Celui qu'on préfère parmi ceux qui répondent.
-        if let Some(index) = first {
-            self.succeeded(index);
-        }
-        first
+        (reachable, first)
     }
 
     /// `abdns test` : chaque serveur interrogé en parallèle, avec son temps de réponse ;
@@ -310,13 +328,23 @@ mod tests {
         let r = resolver();
         assert_eq!(r.order(), vec![0, 1]);
         r.failed(0, &anyhow::anyhow!("test"));
-        assert_eq!(r.order(), vec![1]);
+        assert_eq!(r.order(), vec![1, 0]);
         r.failed(1, &anyhow::anyhow!("test"));
         assert_eq!(r.order(), vec![0, 1]);
         r.succeeded(0);
-        assert_eq!(r.order(), vec![0]);
+        assert_eq!(r.order(), vec![0, 1]);
         assert_eq!(r.active(), Some(0));
         assert_eq!(r.snapshot(), vec![("Google".to_owned(), true), ("Cloudflare".to_owned(), false)]);
+    }
+
+    #[test]
+    fn a_dns_error_keeps_doh_reachable() {
+        let resolver = resolver();
+        let unreachable = || Err(anyhow::anyhow!("offline"));
+        assert_eq!(resolver.observe_probes(&[unreachable(), unreachable()]), (false, None));
+        assert_eq!(resolver.observe_probes(&[Ok(false), unreachable()]), (true, None));
+        assert_eq!(resolver.observe_probes(&[Ok(false), Ok(true)]), (true, Some(1)));
+        assert_eq!(resolver.active(), None);
     }
 
     #[test]
