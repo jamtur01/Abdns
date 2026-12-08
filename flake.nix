@@ -3,12 +3,18 @@
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
 
-  outputs = { self, nixpkgs }:
-    let
-      systems = [ "aarch64-darwin" "x86_64-darwin" "x86_64-linux" "aarch64-linux" ];
-      forAll = f: nixpkgs.lib.genAttrs systems (s: f nixpkgs.legacyPackages.${s});
-    in {
-      packages = forAll (pkgs: { default = pkgs.callPackage ./nix/package.nix { }; });
-      darwinModules.default = import ./nix/darwin.nix self;
-    };
+  outputs = {
+    self,
+    nixpkgs,
+  }: let
+    # Nixpkgs 26.11 no longer supports x86_64-darwin.
+    systems = ["aarch64-darwin" "aarch64-linux" "x86_64-linux"];
+    eachSystem = nixpkgs.lib.genAttrs systems;
+  in {
+    packages = eachSystem (system: {
+      default = nixpkgs.legacyPackages.${system}.callPackage ./nix/package.nix {};
+    });
+    checks = eachSystem (system: {package = self.packages.${system}.default;});
+    darwinModules.default = import ./nix/darwin.nix;
+  };
 }

@@ -111,6 +111,8 @@ Les notifications et la page du portail captif demandent `notify-send` (libnotif
 
 ### Avec nix-darwin (macOS)
 
+La flake fournit des paquets pour macOS Apple Silicon et Linux ARM64 et x86-64. Sur un Mac Intel, utilisez les sources ou l’archive de version. Le module prépare la configuration modifiable et le journal avant de charger le service. Si `initialSettings` est absent, créez `configFile` avant l’activation. Suivez le journal avec `sudo abdns logs -f`.
+
 ```nix
 # flake.nix
 inputs.abdns = { url = "github:abnd-corp/Abdns"; inputs.nixpkgs.follows = "nixpkgs"; };
@@ -132,7 +134,7 @@ abdns.darwinModules.default
 }
 ```
 
-`sudo abdns uninstall` arrête et retire le service, et remet le DNS du réseau (Homebrew : `sudo brew services stop abdns`).
+Pour retirer le service nix-darwin, définissez `services.abdns.enable = false;` puis appliquez la configuration avec `darwin-rebuild switch`.
 
 ### Chemin DoH secret (facultatif)
 

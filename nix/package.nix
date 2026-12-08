@@ -1,13 +1,25 @@
-{ lib, rustPlatform, installShellFiles }:
+{
+  lib,
+  rustPlatform,
+  installShellFiles,
+}:
 rustPlatform.buildRustPackage {
   pname = "abdns";
-  version = "0.2.0";
+  version = (builtins.fromTOML (builtins.readFile ../Cargo.toml)).package.version;
   src = lib.fileset.toSource {
     root = ../.;
-    fileset = lib.fileset.unions [ ../Cargo.toml ../Cargo.lock ../src ../config.example.toml ../man ../completions ];
+    fileset = lib.fileset.unions [
+      ../Cargo.toml
+      ../Cargo.lock
+      ../src
+      ../tests
+      ../config.example.toml
+      ../man
+      ../completions
+    ];
   };
   cargoLock.lockFile = ../Cargo.lock;
-  nativeBuildInputs = [ installShellFiles ];
+  nativeBuildInputs = [installShellFiles];
   postInstall = ''
     installManPage man/abdns.1 man/abdnsd.8
     installShellCompletion --bash --name abdns completions/abdns.bash
