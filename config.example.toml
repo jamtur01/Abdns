@@ -1,5 +1,5 @@
 # abdns configuration — copy to /etc/abdns/config.toml and edit at will:
-# changes are picked up within a few seconds, without restarting (except `listen`).
+# changes are checked every few seconds. Restart after changing `listen` or `state_dir`.
 # Only [[server]] is required; every other value below shows its default.
 
 # Language of notifications: "en" or "fr".
@@ -8,8 +8,8 @@ language = "en"
 # Where the system sends its DNS queries.
 listen = ["127.0.0.1:53", "[::1]:53"]
 
-# Last resort: use the network's DNS (in clear, every name reported) when no encrypted
-# server answers. Needed to sign in to captive portals (train, hotel, airport Wi-Fi).
+# Last resort for ordinary names: use the network's DNS when all DoH servers are unreachable.
+# Those transmissions are logged. Local names use network DNS in every mode. Needed to sign in to captive portals (train, hotel, airport Wi-Fi).
 local_fallback = true
 
 # State (status, forced mode) and names sent in clear.

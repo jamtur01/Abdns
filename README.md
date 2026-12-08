@@ -6,7 +6,7 @@
 
 **English** · [Français](README.fr.md)
 
-**abdns is a local DNS-over-HTTPS (DoH) client for macOS and Linux. It sends every DNS query to your own resolver first, then to encrypted fallbacks in the order you choose, and uses the network's DNS only as a last resort — for example to sign in to a captive portal on train, hotel or airport Wi-Fi. Every name sent in clear is reported to you.**
+**abdns is a local DNS-over-HTTPS (DoH) client for macOS and Linux. It sends ordinary DNS queries to your encrypted resolvers in preference order and can fall back to network DNS on captive Wi-Fi. Local names use the network resolver. Ordinary queries sent in plaintext are logged, with grouped notifications.**
 
 It is written in Rust: a small service (`abdnsd`) and a command-line tool (`abdns`), with its own DoH client (rustls, HTTP/2, the system's certificate store). Windows support is planned.
 
@@ -14,9 +14,9 @@ It is written in Rust: a small service (`abdnsd`) and a command-line tool (`abdn
 
 - **Your resolver, not someone else's.** Point your computer at a self-hosted DoH resolver (Unbound, Knot Resolver, AdGuard Home, Pi-hole behind a DoH front…), even by IP address only.
 - **No censorship from public resolvers.** In several countries, large public resolvers now apply court-ordered blocking or leave: in France, Google, Cloudflare, Cisco OpenDNS and DNS4EU have been ordered to block sites, and Quad9 stops serving French users on 24 November 2026.
-- **Encrypted fallbacks, in your order.** If your resolver is down, the next server in your list answers, then the next. Servers are reached by IP address, so no plaintext lookup is ever needed to find them.
-- **Captive portals still work.** Native encrypted DNS settings break most captive portals. abdns detects the situation, uses the network DNS just long enough, opens the sign-in page, and switches back to encrypted DNS as soon as it answers.
-- **Nothing in clear without you knowing.** While the network DNS is used, new names are reported in a notification and every name is written to a log.
+- **Encrypted fallbacks, in your order.** If your resolver is down, the next server in your list answers, then the next. Servers are reached by IP address without a DNS bootstrap lookup. DoH endpoints must respond directly over HTTPS.
+- **Captive portal support.** When the encrypted resolvers are unreachable and network DNS answers, abdns can switch temporarily to the network resolver and open a detected portal in your browser.
+- **Plaintext logging.** During fallback, abdns logs ordinary queries sent to the network resolver. Notifications summarize new names. Local names and Abdns's own network probes are excluded.
 
 ## How it works
 
@@ -29,32 +29,32 @@ applications ──► abdns (127.0.0.1:53) ──DoH──► server 1 (your re
 
 | Situation | What abdns does |
 |---|---|
-| Server 1 answers | Every query goes to it over DoH; answers are cached for their lifetime |
-| Server 1 fails | The next server answers at once; server 1 is set aside (30 s, up to 5 min) and checked every 30 s |
+| Server 1 is healthy | It handles ordinary cache misses over DoH; cached answers are reused until their TTL expires |
+| Server 1 is unreachable | Healthy servers are tried in configuration order, followed by servers in backoff if needed. Health checks retry all servers |
 | A fallback has been in use for 1 min | One notification ("Fallback server in use"), one more when server 1 is back |
-| No server answers but an answer is cached | The last known answer is served (up to one day, RFC 8767) |
-| Every server fails twice in a row **and** the network DNS answers (captive portal, DoH blocked) | Switches to the network DNS, notifies you once, opens the sign-in page if a portal is detected |
-| Encrypted DNS answers again | Switches back and tells you how long it stayed in clear and how many names were sent |
-| Name of the local network (`nas.lan`, `printer.local`, `router.home.arpa`, DHCP domain, reverse lookup of a private address such as 192.168.x.x) | Always sent to the network DNS, never reported, never counted |
+| No DoH server returns a usable DNS message but an answer is cached | The last known answer can be served for up to one day after expiry |
+| Every DoH server is unreachable on two consecutive checks **and** the network DNS answers (captive portal, DoH blocked) | Switches to the network DNS, notifies you once, opens the sign-in page if a portal is detected |
+| Encrypted DNS answers again | Switches back and tells you the duration and the number of distinct names tracked for notifications |
+| Name of the local network (`nas.lan`, `printer.local`, `router.home.arpa`, DHCP domain, reverse lookup of a private address such as 192.168.x.x) | Sent to the network resolver when available. Otherwise the query fails locally. These names are excluded from reports |
 | DNSSEC failure (SERVFAIL from your resolver) | Stays an error: never a reason to switch to clear |
-| The configuration file changes | Reloaded within 5 s; an invalid file is ignored and reported, the previous one stays |
-| abdns stops or crashes | The system DNS is set back to the network's, so the machine is never left without DNS |
+| The configuration file changes | Checked roughly every 5 s. Invalid changes are reported and the previous configuration stays active |
+| abdns stops normally | The daemon restores the settings it changed and reports restoration errors |
 
 ### Captive portals, step by step
 
 1. You join the Wi-Fi of a train or hotel. Before you sign in, the network blocks every server in your list.
-2. After two failed checks (about 15 s), abdns switches to the network DNS and notifies you once.
-3. It loads Apple's test page through the network: if the answer is not the expected one, a portal is there, and abdns opens its sign-in page in your browser.
-4. Once you are signed in, your encrypted servers answer again: abdns switches back within 10 s and notifies you.
+2. After two failed DoH checks, abdns verifies that network DNS answers, then switches and sends a notification. Timing depends on detection and network timeouts.
+3. It fetches Apple's HTTP test page. For recognized portal responses, it opens the HTTP(S) redirect target or the probe page in your browser.
+4. Once you are signed in, your encrypted servers become reachable again. Abdns checks roughly every 10 s in plaintext mode and reports when it switches back.
 
-Set `local_fallback = false` to forbid this last resort: portals will then not open, but nothing is ever sent in clear.
+Set `local_fallback = false` to disable automatic plaintext fallback for ordinary names and automatic portal opening. `abdns mode local` explicitly overrides that setting. Local names use the network DNS in every mode.
 
 ### Notifications, kept to a minimum
 
 | Event | Notifications |
 |---|---|
 | Switch to the network DNS | 1 |
-| Names sent in clear | new names only, grouped, at most every 5 min |
+| Names sent in clear | new names, grouped roughly every 5 min after the initial report, with a final summary on exit from plaintext mode |
 | Still in clear | 1 every 30 min |
 | Back to encrypted DNS | 1 |
 | Captive portal | 1 per network |
@@ -69,19 +69,11 @@ abdns is two programs, like OpenSSH's `sshd` and `ssh`: **`abdnsd`**, the servic
 
 ### Homebrew (macOS)
 
-Available with the first published version.
-
-```sh
-brew install abnd-corp/tap/abdns
-nano "$(brew --prefix)/etc/abdns/config.toml"   # your servers, in order
-sudo brew services start abdns
-```
+The checked-in formula is for development builds from the main branch. Use the source installation below until a stable tap formula is published.
 
 ### Release archive (macOS)
 
-Available with the first published version.
-
-Every version publishes a universal macOS archive (Apple silicon and Intel) with its SHA-256 checksum on the [releases page](https://github.com/abnd-corp/Abdns/releases). Download it with `curl` (a browser download would be quarantined, as the binaries are not notarized), then:
+The release workflow builds an archive for Apple Silicon and Intel with a SHA-256 checksum. When the archive appears on the [releases page](https://github.com/abnd-corp/Abdns/releases), download it and verify the checksum before installing:
 
 ```sh
 tar -xzf abdns-*-macos-universal.tar.gz && cd abdns-*-macos-universal
@@ -94,6 +86,9 @@ sudo abdns install        # launchd service, starts now and at boot
 
 ```sh
 make release
+sudo mkdir -p /etc/abdns
+sudo cp -n config.example.toml /etc/abdns/config.toml
+sudo nano /etc/abdns/config.toml
 sudo make install         # binaries, manual pages, launchd service
 ```
 
@@ -103,7 +98,9 @@ Linux needs systemd and systemd-resolved (`resolvectl`). NetworkManager (`nmcli`
 
 ```sh
 make release
-sudo mkdir -p /etc/abdns && sudo cp config.example.toml /etc/abdns/config.toml   # your servers, in order
+sudo mkdir -p /etc/abdns
+sudo cp -n config.example.toml /etc/abdns/config.toml
+sudo nano /etc/abdns/config.toml
 sudo make install         # binaries, manual pages, abdnsd.service (systemd)
 ```
 
@@ -141,7 +138,7 @@ If your resolver protects its DoH endpoint with a secret path (`https://203.0.11
 printf '%s' 'https://203.0.113.5/dns-query/<token>' | sudo abdns token
 ```
 
-The token is stored root-only and never written to any log: errors are logged without the URL.
+The command creates new token files with mode 0600. Keep existing token files root-only. DoH errors omit the URL. After rotating a token, run `sudo abdns reload` to read it again.
 
 ## Configuration
 
@@ -164,10 +161,10 @@ url = "https://1.1.1.1/dns-query"
 |---|---|---|
 | `language` | `"en"` | Notifications in `en` or `fr` |
 | `local_fallback` | `true` | Use the network DNS when no server answers (captive portals) |
-| `listen` | `127.0.0.1:53`, `[::1]:53` | Where the system sends its queries (restart to change) |
+| `listen` | `127.0.0.1:53`, `[::1]:53` | Listener addresses. Changes require a restart. System mode requires port 53 |
 | `server` | — | DoH servers, in order: `name`, `url`, `ip` (required if the URL uses a host name), `token_file` |
 | `network_services` | `["Wi-Fi"]` | macOS network services pointed to abdns (ignored on Linux: every physical interface the computer goes out by) |
-| `state_dir` | `/var/run/abdns` | Status and forced mode |
+| `state_dir` | `/var/run/abdns` | Status and forced mode. Changes require a restart |
 | `clear_log` | `/var/log/abdns/clear.log` | Names sent in clear |
 
 Google and Cloudflare are only well-known examples. Privacy-respecting fallbacks with no logs and no filtering include [Mullvad DNS](https://mullvad.net/en/help/dns-over-https-and-dns-over-tls) (`https://dns.mullvad.net/dns-query`, `194.242.2.2`), [DNS.SB](https://dns.sb) (`https://doh.dns.sb/dns-query`, `185.222.222.222`) and [Digitale Gesellschaft](https://www.digitale-gesellschaft.ch/dns/) (`https://dns.digitale-gesellschaft.ch/dns-query`, `185.95.218.42`).
@@ -179,14 +176,14 @@ abdns status                  # mode, servers (● answering), network, names se
 abdns test                    # query every server now, with its response time
 abdns check                   # validate the configuration file, like sshd -t
 abdns mode local              # force the network DNS (stubborn captive portal)
-abdns mode encrypted          # forbid the network DNS
+abdns mode encrypted          # forbid plaintext fallback for ordinary names
 abdns mode auto               # back to automatic
 abdns reload                  # read the configuration again now
 abdns logs -f                 # follow the service log
 abdns --json status           # machine-readable output
 ```
 
-Manual pages: `man abdns`, `man abdnsd`. Shell completion: `abdns completions zsh|bash|fish` (installed automatically by Homebrew and Nix). Names sent in clear are all in `/var/log/abdns/clear.log`.
+Manual pages: `man abdns`, `man abdnsd`. Shell completion: `abdns completions zsh|bash|fish` (installed automatically by Homebrew and Nix). The plaintext query log defaults to `/var/log/abdns/clear.log`. If writing fails, the service log reports the error. Notification summaries can omit names during bursts.
 
 Notifications are shown through `osascript`: allow **Script Editor** in System Settings › Notifications. On Linux they go through `notify-send`, in the graphical session of the logged-in user.
 
@@ -196,22 +193,22 @@ Notifications are shown through `osascript`: allow **Script Editor** in System S
 macOS encrypted DNS profiles accept a single server with no fallback. abdns sets the system DNS to a local client that tries your server first and your fallbacks next, in the order you write them.
 
 **Does encrypted DNS work behind a captive portal (SNCF Wi-Fi, hotel, airport)?**
-Not with native settings: the portal blocks the encrypted server before you sign in. abdns notices that every encrypted server fails while the network DNS answers, uses the network DNS for the sign-in, opens the portal page, and returns to encrypted DNS right after.
+Abdns can fall back to network DNS when all encrypted endpoints are unreachable. It opens recognized HTTP portals and returns to DoH when an encrypted endpoint becomes reachable.
 
 **Which DNS resolvers are not censored in France?**
 Your own resolver, or no-log resolvers outside French jurisdiction such as Mullvad, DNS.SB or Digitale Gesellschaft. Google, Cloudflare, Cisco and DNS4EU apply French blocking orders, and Quad9 leaves France on 24 November 2026.
 
 **Are local names like `nas.lan` or reverse lookups of 192.168.x.x sent to the internet?**
-No. Names of the local network always go to the network DNS, in every mode, and are never reported or counted.
+Local names use network DNS in every mode. When no network resolver is known, the query fails locally. These names are excluded from the plaintext reports.
 
 **Can I change servers without restarting?**
-Yes. Edit the configuration file: abdns reloads it within 5 seconds and confirms with a notification. A mistake in the file is reported and the previous configuration stays in use.
+Yes. Abdns checks for edits roughly every 5 seconds. Use `abdns reload` to request a reload, including after a token-only change. Invalid changes leave the previous configuration active. Restart after changing the listener addresses or state directory.
 
 **Does abdns work with a VPN?**
-Yes. A VPN such as Proton VPN or WireGuard sets its own DNS while connected; abdns is used again as soon as it disconnects.
+A VPN may provide its own DNS or take over the default route. DNS behavior while connected depends on the VPN's routing and DNS settings.
 
 **What happens if abdns crashes?**
-The system DNS is set back to the network's, and launchd (macOS) or systemd (Linux) restarts abdns within 30 seconds.
+A sudden exit such as SIGKILL bypasses DNS restoration. The machine may keep pointing to the relay until the service restarts or DNS is reset manually.
 
 **Do I need Nix?**
 No. Homebrew, the release archive and `make install` work without it.
@@ -219,16 +216,16 @@ No. Homebrew, the release archive and `make install` work without it.
 ## Limitations
 
 - macOS and Linux for now; Windows is planned (`src/platform/`).
-- Linux: systemd-resolved is required. abdns takes over the physical interfaces (Ethernet, Wi-Fi) the computer goes out by, not VPNs, bridges or containers, which keep their own DNS. If something else changes that setting, abdns sets it again within 5 seconds. If abdns is killed without warning (SIGKILL), the system keeps pointing to it until systemd restarts it, within 30 seconds.
+- Linux: systemd-resolved is required. abdns takes over the physical interfaces (Ethernet, Wi-Fi) the computer goes out by, not VPNs, bridges or containers, which keep their own DNS. Abdns checks its settings roughly every 5 seconds.
 - In local mode, answers are not DNSSEC-validated, and a network that deliberately blocks encrypted DNS gets local mode. Notifications make it visible; `local_fallback = false` or `abdns mode encrypted` forbids it.
-- The network DNS is the one of the DHCP lease (IPv4).
+- On macOS, network DNS discovery uses the IPv4 DHCP lease. On Linux, it uses the DHCP lease when available and the systemd-resolved link settings otherwise.
 - Browsers or apps with their own secure DNS setting, and iCloud Private Relay, bypass the system DNS. Set Firefox and Chrome secure DNS to "system".
 
 ## Compared with
 
 | | abdns | macOS DNS profile | dnscrypt-proxy | AdGuard dnsproxy |
 |---|---|---|---|---|
-| Your own resolver first, strict order | yes | single server | no (fastest wins) | no (two tiers, load-balanced) |
+| Upstream selection | ordered preference with backoff | one DoH endpoint per profile payload | configurable load balancing | configurable upstream modes and a fallback tier |
 | Encrypted fallbacks | yes | no | yes | yes |
 | Captive portals | yes, automatic | no | no | no |
 | Names sent in clear reported | yes | — | no | no |
@@ -242,7 +239,7 @@ make check                      # formatting, Clippy (warnings as errors), tests
 make build
 ```
 
-To try abdns without touching the system DNS, use a `listen` port above 1024 and run `cargo run -- --config my.toml service --no-system`, then query it with `dig @127.0.0.1 -p <port> example.com`. Only `src/platform/` depends on the operating system: Windows support means implementing its functions there. Dependencies and their changelogs: [`docs/stack.md`](docs/stack.md); design decisions: [`docs/adr/`](docs/adr/).
+To try abdns without touching the system DNS, use a `listen` port above 1024 and run `cargo run --bin abdnsd -- --config my.toml --no-system`, then query it with `dig @127.0.0.1 -p <port> example.com`. Windows service integration is planned. Dependencies and their changelogs: [`docs/stack.md`](docs/stack.md); design decisions: [`docs/adr/`](docs/adr/).
 
 ## Contributing
 

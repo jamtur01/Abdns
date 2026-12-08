@@ -6,7 +6,7 @@
 
 [English](README.md) · **Français**
 
-**abdns est un client DNS-over-HTTPS (DoH) local pour macOS et Linux. Il envoie chaque requête DNS d'abord à votre propre résolveur, puis à des secours chiffrés dans l'ordre que vous choisissez, et n'utilise le DNS du réseau qu'en dernier recours, par exemple pour se connecter au portail captif du Wi-Fi d'un train, d'un hôtel ou d'un aéroport. Chaque domaine envoyé en clair vous est signalé.**
+**abdns est un client DNS-over-HTTPS (DoH) local pour macOS et Linux. Il envoie les requêtes ordinaires aux résolveurs chiffrés dans l'ordre choisi et peut passer au DNS du réseau sur un Wi-Fi captif. Les noms locaux utilisent le résolveur du réseau. Les requêtes ordinaires envoyées en clair sont journalisées et font l'objet de notifications groupées.**
 
 Il est écrit en Rust : un petit service (`abdnsd`) et un outil en ligne de commande (`abdns`), avec son propre client DoH (rustls, HTTP/2, magasin de certificats du système). Windows est prévu.
 
@@ -14,9 +14,9 @@ Il est écrit en Rust : un petit service (`abdnsd`) et un outil en ligne de comm
 
 - **Votre résolveur, pas celui d'un autre.** Le poste interroge votre résolveur DoH auto-hébergé (Unbound, Knot Resolver, AdGuard Home, Pi-hole derrière un frontal DoH…), même joignable par sa seule adresse IP.
 - **Pas de censure des résolveurs publics.** Dans plusieurs pays, les grands résolveurs publics appliquent des blocages ordonnés par la justice ou se retirent : en France, Google, Cloudflare, Cisco OpenDNS et DNS4EU ont reçu des ordres de blocage, et Quad9 cesse de servir les utilisateurs français le 24 novembre 2026.
-- **Des secours chiffrés, dans votre ordre.** Si votre résolveur tombe, le serveur suivant de votre liste répond, puis le suivant. Les serveurs sont joints par adresse IP : aucune requête en clair pour les trouver.
-- **Les portails captifs fonctionnent.** Les réglages de DNS chiffré natifs cassent la plupart des portails. abdns détecte la situation, utilise le DNS du réseau juste le temps nécessaire, ouvre la page de connexion, puis revient au chiffré dès qu'il répond.
-- **Rien en clair à votre insu.** Tant que le DNS du réseau est utilisé, les nouveaux domaines sont signalés par notification et tous sont écrits dans un journal.
+- **Des secours chiffrés, dans votre ordre.** Si votre résolveur tombe, le serveur suivant de votre liste répond, puis le suivant. Les serveurs sont joints par adresse IP, sans requête DNS préalable. Les serveurs DoH doivent répondre directement en HTTPS.
+- **Prise en charge des portails captifs.** Lorsque les résolveurs chiffrés sont injoignables et que le DNS du réseau répond, abdns peut passer temporairement sur ce DNS et ouvrir un portail détecté dans le navigateur.
+- **Journal des requêtes en clair.** En mode de secours, abdns journalise les requêtes ordinaires envoyées au DNS du réseau. Les notifications résument les nouveaux noms. Les noms locaux et les propres sondes réseau d'abdns sont exclus.
 
 ## Fonctionnement
 
@@ -29,32 +29,32 @@ applications ──► abdns (127.0.0.1:53) ──DoH──► serveur 1 (votre 
 
 | Situation | Réaction d'abdns |
 |---|---|
-| Le serveur 1 répond | Toutes les requêtes y vont en DoH ; les réponses sont gardées en cache le temps de leur durée de vie |
-| Le serveur 1 échoue | Le serveur suivant répond aussitôt ; le serveur 1 est mis de côté (30 s, jusqu'à 5 min) et contrôlé toutes les 30 s |
+| Le serveur 1 est disponible | Il reçoit en DoH les requêtes ordinaires sans réponse valide en cache |
+| Le serveur 1 est injoignable | Les serveurs disponibles sont essayés dans l'ordre de configuration, puis les serveurs mis de côté si nécessaire. Les contrôles interrogent tous les serveurs |
 | Un secours est utilisé depuis 1 min | Une notification (« Secours utilisé »), une autre au retour du serveur 1 |
-| Aucun serveur ne répond mais une réponse est en cache | La dernière réponse connue est servie (jusqu'à un jour, RFC 8767) |
-| Tous les serveurs échouent deux fois de suite **et** le DNS du réseau répond (portail captif, DoH bloqué) | Bascule sur le DNS du réseau, une seule notification, ouverture de la page de connexion si un portail est détecté |
-| Le DNS chiffré répond de nouveau | Retour au chiffré, avec la durée passée en clair et le nombre de domaines envoyés |
-| Nom du réseau local (`nas.lan`, `imprimante.local`, `box.home.arpa`, domaine DHCP, recherche inverse d'une adresse privée comme 192.168.x.x) | Toujours envoyé au DNS du réseau, jamais signalé ni compté |
+| Aucun serveur DoH ne renvoie de message DNS exploitable et une réponse est en cache | La dernière réponse connue peut être servie jusqu'à un jour après expiration |
+| Tous les serveurs DoH sont injoignables lors de deux contrôles consécutifs **et** le DNS du réseau répond (portail captif, DoH bloqué) | Bascule sur le DNS du réseau, une seule notification, ouverture de la page de connexion si un portail est détecté |
+| Le DNS chiffré répond de nouveau | Retour au chiffré, avec la durée et le nombre de domaines distincts suivis pour les notifications |
+| Nom du réseau local (`nas.lan`, `imprimante.local`, `box.home.arpa`, domaine DHCP, recherche inverse d'une adresse privée comme 192.168.x.x) | Envoyé au DNS du réseau s'il est connu. Sinon, la requête échoue localement. Ces noms sont exclus des rapports |
 | Échec DNSSEC (SERVFAIL de votre résolveur) | Reste une erreur : jamais une raison de passer en clair |
-| Le fichier de configuration change | Relu en moins de 5 s ; un fichier invalide est ignoré et signalé, l'ancien reste en service |
-| abdns s'arrête ou plante | Le DNS du poste est remis sur celui du réseau : la machine n'est jamais sans DNS |
+| Le fichier de configuration change | Vérifié environ toutes les 5 s. Un fichier invalide est signalé et l'ancienne configuration reste en service |
+| abdns s'arrête normalement | Le service rétablit les réglages qu'il a modifiés et signale les erreurs de restauration |
 
 ### Les portails captifs, pas à pas
 
 1. Vous rejoignez le Wi-Fi d'un train ou d'un hôtel. Avant la connexion, le réseau bloque tous les serveurs de votre liste.
-2. Après deux contrôles ratés (environ 15 s), abdns passe sur le DNS du réseau et vous prévient une fois.
-3. Il charge la page d'essai d'Apple par le réseau : si la réponse n'est pas celle attendue, il y a un portail, et abdns ouvre sa page de connexion dans le navigateur.
-4. Une fois connecté, vos serveurs chiffrés répondent de nouveau : abdns revient au chiffré en moins de 10 s et vous prévient.
+2. Après deux contrôles DoH infructueux, abdns vérifie que le DNS du réseau répond, puis bascule et vous prévient. Le délai dépend de la détection et du réseau.
+3. Il charge la page d'essai HTTP d'Apple. Si la réponse correspond à un portail reconnu, abdns ouvre la cible HTTP(S) de la redirection ou la page d'essai dans le navigateur.
+4. Une fois connecté, vos serveurs chiffrés redeviennent joignables. Abdns les contrôle environ toutes les 10 s en mode local et vous prévient au retour au chiffré.
 
-`local_fallback = false` interdit ce dernier recours : les portails ne s'ouvriront plus, mais rien ne partira jamais en clair.
+`local_fallback = false` désactive le secours automatique en clair pour les noms ordinaires et l'ouverture automatique des portails. `abdns mode local` permet de forcer ce secours. Les noms locaux utilisent le DNS du réseau dans tous les modes.
 
 ### Des notifications limitées
 
 | Événement | Notifications |
 |---|---|
 | Passage sur le DNS du réseau | 1 |
-| Domaines envoyés en clair | les nouveaux seulement, groupés, au plus toutes les 5 min |
+| Domaines envoyés en clair | les nouveaux noms, groupés environ toutes les 5 min après le premier rapport, avec un bilan à la sortie du mode local |
 | Toujours en clair | 1 toutes les 30 min |
 | Retour au chiffré | 1 |
 | Portail captif | 1 par réseau |
@@ -69,19 +69,11 @@ abdns est fait de deux programmes, comme `sshd` et `ssh` d'OpenSSH : **`abdnsd`*
 
 ### Homebrew (macOS)
 
-Disponible avec la première version publiée.
-
-```sh
-brew install abnd-corp/tap/abdns
-nano "$(brew --prefix)/etc/abdns/config.toml"   # vos serveurs, dans l'ordre
-sudo brew services start abdns
-```
+La formule du dépôt sert aux versions de développement de la branche principale. Utilisez l'installation depuis les sources ci-dessous en attendant une formule stable dans le tap.
 
 ### Archive d'une version (macOS)
 
-Disponible avec la première version publiée.
-
-Chaque version publie une archive macOS universelle (Apple Silicon et Intel) avec sa somme SHA-256 sur la [page des versions](https://github.com/abnd-corp/Abdns/releases). La télécharger avec `curl` (un téléchargement par le navigateur serait mis en quarantaine, les binaires n'étant pas notariés), puis :
+La tâche de publication construit une archive Apple Silicon et Intel avec sa somme SHA-256. Lorsqu'elle est disponible sur la [page des versions](https://github.com/abnd-corp/Abdns/releases), téléchargez-la et vérifiez la somme avant l'installation :
 
 ```sh
 tar -xzf abdns-*-macos-universal.tar.gz && cd abdns-*-macos-universal
@@ -94,6 +86,9 @@ sudo abdns install        # service launchd, démarré tout de suite et au déma
 
 ```sh
 make release
+sudo mkdir -p /etc/abdns
+sudo cp -n config.example.toml /etc/abdns/config.toml
+sudo nano /etc/abdns/config.toml
 sudo make install         # programmes, pages de manuel, service launchd
 ```
 
@@ -103,7 +98,9 @@ Linux demande systemd et systemd-resolved (`resolvectl`). NetworkManager (`nmcli
 
 ```sh
 make release
-sudo mkdir -p /etc/abdns && sudo cp config.example.toml /etc/abdns/config.toml   # vos serveurs, dans l'ordre
+sudo mkdir -p /etc/abdns
+sudo cp -n config.example.toml /etc/abdns/config.toml
+sudo nano /etc/abdns/config.toml
 sudo make install         # programmes, pages de manuel, abdnsd.service (systemd)
 ```
 
@@ -142,7 +139,7 @@ Si votre résolveur protège son adresse DoH par un chemin secret (`https://203.
 printf '%s' 'https://203.0.113.5/dns-query/<jeton>' | sudo abdns token
 ```
 
-Le jeton est rangé lisible par l'administrateur seul et n'apparaît dans aucun journal : les erreurs sont journalisées sans l'adresse.
+La commande crée les nouveaux fichiers de jeton avec le mode 0600. Gardez les fichiers existants accessibles à la racine seule. Les erreurs DoH omettent l'adresse. Après une rotation, lancez `sudo abdns reload` pour relire le jeton.
 
 ## Configuration
 
@@ -170,14 +167,14 @@ abdns status                  # mode, serveurs (● celui qui répond), réseau,
 abdns test                    # interroge chaque serveur maintenant, avec son temps de réponse
 abdns check                   # vérifie le fichier de configuration, comme sshd -t
 abdns mode local              # impose le DNS du réseau (portail récalcitrant)
-abdns mode encrypted          # interdit le DNS du réseau
+abdns mode encrypted          # interdit le secours en clair pour les noms ordinaires
 abdns mode auto               # revient au choix automatique
 abdns reload                  # relit la configuration tout de suite
 abdns logs -f                 # suit le journal du service
 abdns --json status           # sortie pour les scripts
 ```
 
-Pages de manuel : `man abdns`, `man abdnsd`. Autocomplétion : `abdns completions zsh|bash|fish` (installée d'office par Homebrew et Nix). Tous les domaines envoyés en clair sont dans `/var/log/abdns/clear.log`.
+Pages de manuel : `man abdns`, `man abdnsd`. Autocomplétion : `abdns completions zsh|bash|fish` (installée d'office par Homebrew et Nix). Le journal des requêtes en clair se trouve par défaut dans `/var/log/abdns/clear.log`. Le journal du service signale les erreurs d'écriture. Les notifications peuvent omettre des noms lors d'un pic de requêtes.
 
 Les notifications passent par `osascript` : autoriser **Éditeur de script** dans Réglages › Notifications. Sous Linux, elles passent par `notify-send`, dans la session graphique de l'utilisateur connecté.
 
@@ -187,22 +184,22 @@ Les notifications passent par `osascript` : autoriser **Éditeur de script** dan
 Les profils DNS chiffrés de macOS n'acceptent qu'un serveur, sans secours. abdns règle le DNS du système sur un client local qui essaie votre serveur d'abord, vos secours ensuite, dans l'ordre où vous les écrivez.
 
 **Le DNS chiffré fonctionne-t-il derrière un portail captif (Wi-Fi SNCF, hôtel, aéroport) ?**
-Pas avec les réglages natifs : le portail bloque le serveur chiffré avant la connexion. abdns constate que tous les serveurs chiffrés échouent alors que le DNS du réseau répond, utilise le DNS du réseau pour la connexion, ouvre la page du portail et revient au chiffré juste après.
+Abdns peut utiliser le DNS du réseau lorsque tous les serveurs chiffrés sont injoignables. Il ouvre les portails HTTP reconnus et revient au DoH dès qu'un serveur chiffré redevient joignable.
 
 **Quels résolveurs DNS ne sont pas censurés en France ?**
 Votre propre résolveur, ou des résolveurs sans journaux hors de la juridiction française comme Mullvad, DNS.SB ou Digitale Gesellschaft. Google, Cloudflare, Cisco et DNS4EU appliquent les ordres de blocage français, et Quad9 quitte la France le 24 novembre 2026.
 
 **Les noms locaux comme `nas.lan` ou les recherches inverses de 192.168.x.x partent-ils sur Internet ?**
-Non. Les noms du réseau local vont toujours au DNS du réseau, dans tous les modes, sans être signalés ni comptés.
+Les noms locaux utilisent le DNS du réseau dans tous les modes. Si aucun résolveur du réseau n'est connu, la requête échoue localement. Ces noms sont exclus des rapports.
 
 **Peut-on changer de serveurs sans redémarrer ?**
-Oui. Modifiez le fichier de configuration : abdns le relit en moins de 5 secondes et le confirme par une notification. Une erreur dans le fichier est signalée et l'ancienne configuration reste en service.
+Oui. Abdns vérifie le fichier environ toutes les 5 secondes. Utilisez `abdns reload` pour demander une relecture, notamment après un changement de jeton seul. Une configuration invalide laisse l'ancienne en service. Redémarrez après un changement des adresses d'écoute ou du répertoire d'état.
 
 **abdns fonctionne-t-il avec un VPN ?**
-Oui. Un VPN comme Proton VPN ou WireGuard impose son propre DNS tant qu'il est connecté ; abdns reprend dès la déconnexion.
+Un VPN peut fournir son propre DNS ou modifier la route par défaut. Le comportement dépend de ses réglages DNS et de routage.
 
 **Que se passe-t-il si abdns plante ?**
-Le DNS du poste est remis sur celui du réseau, et launchd (macOS) ou systemd (Linux) relance abdns en moins de 30 secondes.
+Un arrêt brutal comme SIGKILL empêche la restauration du DNS. Le système peut continuer à pointer vers le relais jusqu'au redémarrage du service ou au rétablissement manuel du DNS.
 
 **Faut-il Nix ?**
 Non. Homebrew, l'archive d'une version et `make install` fonctionnent sans.
@@ -210,9 +207,9 @@ Non. Homebrew, l'archive d'une version et `make install` fonctionnent sans.
 ## Limites
 
 - macOS et Linux pour l'instant ; Windows est prévu (`src/platform/`).
-- Linux : systemd-resolved est nécessaire. abdns prend en charge les interfaces physiques (Ethernet, Wi-Fi) par lesquelles le poste sort, pas les VPN, ponts ni conteneurs, qui gardent leur DNS. Si autre chose change ce réglage, abdns le refait en moins de 5 secondes. Si abdns est tué sans préavis (SIGKILL), le système reste réglé sur lui jusqu'à ce que systemd le relance, en moins de 30 secondes.
+- Linux : systemd-resolved est nécessaire. abdns prend en charge les interfaces physiques (Ethernet, Wi-Fi) par lesquelles le poste sort, pas les VPN, ponts ni conteneurs, qui gardent leur DNS. Abdns vérifie ses réglages environ toutes les 5 secondes.
 - En mode local, les réponses ne sont pas vérifiées par DNSSEC, et un réseau qui bloque exprès le DNS chiffré obtient le mode local. Les notifications le montrent ; `local_fallback = false` ou `abdns mode encrypted` l'interdisent.
-- Le DNS du réseau est celui du bail DHCP (IPv4).
+- Sur macOS, le DNS du réseau vient du bail DHCP IPv4. Sur Linux, abdns consulte le bail DHCP lorsqu'il est disponible, puis les réglages systemd-resolved de l'interface.
 - Les navigateurs ou applications réglés sur leur propre DNS sécurisé, et le Relais privé iCloud, contournent le DNS du système. Régler le DNS sécurisé de Firefox et Chrome sur « système ».
 
 ## Développement
@@ -222,7 +219,7 @@ make check                      # formatage, Clippy (avertissements bloquants), 
 make build
 ```
 
-Pour essayer abdns sans toucher au DNS du système : un port `listen` au-dessus de 1024, `cargo run -- --config essai.toml service --no-system`, puis `dig @127.0.0.1 -p <port> example.com`. Seul `src/platform/` dépend du système : Windows s'y ajoutera. Dépendances et changelogs : [`docs/stack.md`](docs/stack.md) ; décisions : [`docs/adr/`](docs/adr/).
+Pour essayer abdns sans toucher au DNS du système : un port `listen` au-dessus de 1024, `cargo run --bin abdnsd -- --config essai.toml --no-system`, puis `dig @127.0.0.1 -p <port> example.com`. L'intégration du service à Windows est prévue. Dépendances et changelogs : [`docs/stack.md`](docs/stack.md) ; décisions : [`docs/adr/`](docs/adr/).
 
 ## Contribuer
 

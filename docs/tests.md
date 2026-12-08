@@ -22,6 +22,6 @@ Les tests d'intégration sont réservés aux systèmes Unix (socket de commande,
 ## Ce qui n'est pas couvert
 
 - **Un serveur DoH qui répond.** Il demande un faux serveur TLS, donc une autorité de confiance pour le client (qui utilise le magasin de certificats du système). À prévoir : une option de test pour ajouter un certificat racine, décidée dans une issue.
-- **La machine d'états de la garde** (bascule en clair, retour, portail, notifications). Elle mélange décisions et effets (réseau, fichiers, système) : il faut séparer la décision de ses effets pour la tester sans réseau.
+- **Le déroulement complet de la garde sur un réseau captif.** Les tests couvrent la fin du secours en clair lors d'un changement de réseau ou de configuration, ainsi que l'analyse de la réponse HTTP du portail. La bascule de bout en bout et l'ouverture du navigateur demandent un environnement réseau dédié.
 - **Les fonctions qui modifient le système** (`set_system_dns`, `install`, `uninstall`, `notify`, `open`) : seules leurs parties pures sont testées. À vérifier à la main sur un vrai poste, ou dans une machine virtuelle.
 - **Windows** : pas encore pris en charge.
