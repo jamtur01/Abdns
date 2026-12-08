@@ -110,7 +110,11 @@ fn service_lifecycle() {
 
     // 3. `abdns test` interroge chaque serveur : celui-ci est muet, la commande le dit et échoue.
     let tested = run(&config, &["test"], "");
-    assert!(!tested.status.success());
+    assert_eq!(tested.status.code(), Some(1));
+    let tested_json = run(&config, &["--json", "test"], "");
+    assert_eq!(tested_json.status.code(), Some(1));
+    let results: serde_json::Value = serde_json::from_slice(&tested_json.stdout).expect("JSON test results");
+    assert_eq!(results[0]["ok"], false);
     assert!(String::from_utf8_lossy(&tested.stdout).contains("✗ dead"), "{}", String::from_utf8_lossy(&tested.stdout));
 
     // 4. Le mode forcé passe par la socket. « local » n'est pas affirmé sur le mode atteint : il
