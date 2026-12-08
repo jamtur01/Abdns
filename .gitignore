@@ -1,3 +1,5 @@
 /target
 /result
 __pycache__/
+/macos/*.xcodeproj
+/macos/AbdnsMenu/Info.generated.plist
