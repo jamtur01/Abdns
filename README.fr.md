@@ -214,6 +214,8 @@ Non. Homebrew, l'archive d'une version et `make install` fonctionnent sans.
 
 ### Rétablissement du DNS en déplacement
 
+Un seul service Abdns à la fois peut gérer le DNS du système.
+
 Abdns enregistre les réglages DNS avant de prendre la main et les réconcilie au
 redémarrage. Sous macOS, un changement d'association Wi-Fi détecté met fin au repli. Sous
 Linux, les domaines de recherche sont conservés.

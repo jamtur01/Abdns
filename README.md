@@ -234,6 +234,8 @@ No. Homebrew, the release archive and `make install` work without it.
 
 ### DNS recovery after roaming
 
+Only one Abdns daemon can manage system DNS at a time.
+
 Abdns saves the previous DNS settings before taking over. It reconciles them on restart,
 clears fallback after a detected Wi-Fi association change on macOS, and preserves Linux
 search domains during takeover.
