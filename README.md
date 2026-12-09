@@ -40,6 +40,12 @@ applications ──► abdns (127.0.0.1:53) ──DoH──► server 1 (your re
 | The configuration file changes | Reloaded within 5 s; an invalid file is ignored and reported, the previous one stays |
 | abdns stops or crashes | The system DNS is set back to the network's, so the machine is never left without DNS |
 
+### DoH transport
+
+Abdns connects to configured upstreams directly over HTTPS. Hostname endpoints require a
+bootstrap IP. The client validates the response against the DNS question and tries the
+next server after transport or protocol failure.
+
 ### Captive portals, step by step
 
 1. You join the Wi-Fi of a train or hotel. Before you sign in, the network blocks every server in your list.

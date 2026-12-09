@@ -40,6 +40,12 @@ applications ──► abdns (127.0.0.1:53) ──DoH──► serveur 1 (votre 
 | Le fichier de configuration change | Relu en moins de 5 s ; un fichier invalide est ignoré et signalé, l'ancien reste en service |
 | abdns s'arrête ou plante | Le DNS du poste est remis sur celui du réseau : la machine n'est jamais sans DNS |
 
+### Transport DoH
+
+Abdns joint les serveurs directement en HTTPS. Une URL avec un nom exige une IP de
+démarrage. Le client vérifie la réponse puis essaie le serveur suivant en cas d'échec du
+transport ou du protocole.
+
 ### Les portails captifs, pas à pas
 
 1. Vous rejoignez le Wi-Fi d'un train ou d'un hôtel. Avant la connexion, le réseau bloque tous les serveurs de votre liste.
