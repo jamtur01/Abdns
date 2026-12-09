@@ -40,6 +40,12 @@ applications ──► abdns (127.0.0.1:53) ──DoH──► serveur 1 (votre 
 | Le fichier de configuration change | Vérifié environ toutes les 5 s. Un fichier invalide est signalé et l'ancienne configuration reste en service |
 | abdns s'arrête normalement | Le service rétablit les réglages qu'il a modifiés et signale les erreurs. Les réglages sauvegardés survivent à un redémarrage du service |
 
+### Délai des requêtes chiffrées
+
+Les tentatives DoH partagent un délai de 1,75 seconde. À l'expiration du délai, Abdns
+renvoie une réponse admissible du cache ou SERVFAIL. Le diagnostic de transport indique la
+phase et la durée sans afficher le nom demandé ni l'URL.
+
 ### Les portails captifs, pas à pas
 
 1. Vous rejoignez le Wi-Fi d'un train ou d'un hôtel. Avant la connexion, le réseau bloque tous les serveurs de votre liste.
