@@ -190,6 +190,12 @@ Manual pages: `man abdns`, `man abdnsd`. Shell completion: `abdns completions zs
 
 Notifications are shown through `osascript`: allow **Script Editor** in System Settings › Notifications. On Linux they go through `notify-send`, in the graphical session of the logged-in user.
 
+### Relay routing
+
+Local names go to the network DNS when it is available; otherwise they fail locally. The
+relay does not send a local name to public DoH. Abdns restores the system DNS on orderly
+shutdown.
+
 ## FAQ
 
 **How do I use my own DNS-over-HTTPS server on macOS with a fallback?**

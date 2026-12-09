@@ -181,6 +181,11 @@ Pages de manuel : `man abdns`, `man abdnsd`. Autocomplétion : `abdns completion
 
 Les notifications passent par `osascript` : autoriser **Éditeur de script** dans Réglages › Notifications. Sous Linux, elles passent par `notify-send`, dans la session graphique de l'utilisateur connecté.
 
+### Routage du relais
+
+Les noms locaux vont au DNS du réseau lorsqu'il est disponible. Sinon la requête échoue
+localement. Abdns rétablit le DNS du système lors d'un arrêt normal.
+
 ## Questions fréquentes
 
 **Comment utiliser mon propre serveur DNS-over-HTTPS sur macOS avec un secours ?**
