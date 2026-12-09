@@ -46,6 +46,12 @@ Les tentatives DoH partagent un délai de 1,75 seconde. À l'expiration du déla
 renvoie une réponse admissible du cache ou SERVFAIL. Le diagnostic de transport indique la
 phase et la durée sans afficher le nom demandé ni l'URL.
 
+### Transport DoH
+
+Abdns joint les serveurs directement en HTTPS. Une URL avec un nom exige une IP de
+démarrage. Le client vérifie la réponse puis essaie le serveur suivant en cas d'échec du
+transport ou du protocole.
+
 ### Les portails captifs, pas à pas
 
 1. Vous rejoignez le Wi-Fi d'un train ou d'un hôtel. Avant la connexion, le réseau bloque tous les serveurs de votre liste.

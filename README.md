@@ -46,6 +46,12 @@ DoH attempts share a 1.75-second budget. When the budget expires, Abdns returns 
 eligible cached answer or SERVFAIL. Transport diagnostics report the failure phase and
 elapsed time without recording a query name or endpoint URL.
 
+### DoH transport
+
+Abdns connects to configured upstreams directly over HTTPS. Hostname endpoints require a
+bootstrap IP. The client validates the response against the DNS question and tries the
+next server after transport or protocol failure.
+
 ### Captive portals, step by step
 
 1. You join the Wi-Fi of a train or hotel. Before you sign in, the network blocks every server in your list.
