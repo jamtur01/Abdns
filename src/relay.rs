@@ -155,9 +155,7 @@ impl Shared {
             Route::Blocked => dns::blocked(query),
             Route::Private { resolver, suffix } => {
                 debug_assert!(dns::under_suffix(&name, &suffix));
-                exchange(resolver?, query, tcp, NETWORK_TIMEOUT)
-                    .ok()
-                    .filter(|reply| dns::id(query).is_some_and(|id| dns::valid_response(query, reply, id)))
+                exchange(resolver?, query, tcp, NETWORK_TIMEOUT).ok()
             }
             Route::Encrypted => resolver.resolve(query),
             Route::Network(lan, name) => lan.servers.into_iter().find_map(|server| {
@@ -184,14 +182,17 @@ fn exchange_udp(server: SocketAddr, query: &[u8], timeout: Duration, sent: impl 
     let local: SocketAddr = if server.is_ipv4() { ([0, 0, 0, 0], 0).into() } else { ([0u16; 8], 0).into() };
     let socket = UdpSocket::bind(local)?;
     socket.connect(server)?;
-    socket.set_read_timeout(Some(timeout))?;
+    let id = dns::id(query).context("missing DNS query ID")?;
+    let deadline = Instant::now() + timeout;
     socket.send(query)?;
     sent();
     let mut buf = vec![0; 65_535];
     loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        anyhow::ensure!(!remaining.is_zero(), "{server} did not answer in time");
+        socket.set_read_timeout(Some(remaining))?;
         let n = socket.recv(&mut buf).with_context(|| format!("{server} did not answer"))?;
-        // Réponse d'une autre requête : ignorée (protection contre les réponses forgées).
-        if n >= 12 && dns::id(&buf[..n]) == dns::id(query) {
+        if dns::valid_response(query, &buf[..n], id) {
             buf.truncate(n);
             return Ok(buf);
         }
@@ -221,7 +222,8 @@ fn exchange_tcp(server: SocketAddr, query: &[u8], timeout: Duration, sent: impl 
     write_frame(&mut stream, query)?;
     sent();
     let reply = read_frame(&mut stream)?;
-    anyhow::ensure!(dns::id(&reply) == dns::id(query), "{server}: unexpected id");
+    let id = dns::id(query).context("missing DNS query ID")?;
+    anyhow::ensure!(dns::valid_response(query, &reply, id), "{server}: invalid DNS response");
     Ok(reply)
 }
 
@@ -416,14 +418,15 @@ mod tests {
     }
 
     #[test]
-    fn tcp_framing_and_identifier_check() {
-        for (answer_id_xor, ok) in [(0, true), (1, false)] {
+    fn tcp_framing_checks_response_and_identifier() {
+        for (answer_id_xor, response, ok) in [(0, true, true), (1, true, false), (0, false, false)] {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
             thread::spawn(move || {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut msg = read_frame(&mut stream).unwrap();
                 msg[0] ^= answer_id_xor;
+                msg[2] |= u8::from(response) << 7;
                 write_frame(&mut stream, &msg).unwrap();
             });
             let query = dns::query(0x0a0b, "example.com", 1);
