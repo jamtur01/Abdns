@@ -42,8 +42,9 @@ applications ──► abdns (127.0.0.1:53) ──DoH──► serveur 1 (votre 
 
 ### Délai des requêtes chiffrées
 
-Les tentatives DoH partagent un délai de 1,75 seconde. À l'expiration du délai, Abdns
-renvoie une réponse admissible du cache ou SERVFAIL. Le diagnostic de transport indique la
+Les tentatives DoH partagent un délai de 1,75 seconde. Chaque tentative prend une part
+du temps restant pour laisser aux serveurs suivants le temps de répondre. À l'expiration
+du délai, Abdns renvoie une réponse admissible du cache ou SERVFAIL. Le diagnostic indique la
 phase et la durée sans afficher le nom demandé ni l'URL.
 
 ### Les portails captifs, pas à pas

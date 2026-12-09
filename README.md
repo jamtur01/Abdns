@@ -42,7 +42,8 @@ applications ──► abdns (127.0.0.1:53) ──DoH──► server 1 (your re
 
 ### Encrypted query timeout
 
-DoH attempts share a 1.75-second budget. When the budget expires, Abdns returns an
+DoH attempts share a 1.75-second budget. Each attempt gets a share of the time left,
+so later servers have time to respond. When the budget expires, Abdns returns an
 eligible cached answer or SERVFAIL. Transport diagnostics report the failure phase and
 elapsed time without recording a query name or endpoint URL.
 
