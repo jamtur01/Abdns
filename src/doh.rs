@@ -56,6 +56,7 @@ struct Entry {
 pub struct Resolver {
     upstreams: Vec<Upstream>,
     blocklist: Blocklist,
+    private_zones: Vec<config::PrivateZone>,
     health: Mutex<Vec<Health>>,
     cache: Mutex<HashMap<Vec<u8>, Entry>>,
     /// Dernier serveur qui a répondu, `NONE` avant la première réponse.
@@ -118,7 +119,18 @@ impl Resolver {
             .collect::<Result<Vec<_>>>()?;
         let health = Mutex::new(vec![Health::default(); upstreams.len()]);
         let blocklist = Blocklist::read(config.blocklist_file.as_deref())?;
-        Ok(Self { upstreams, blocklist, health, cache: Mutex::new(HashMap::new()), last: AtomicUsize::new(NONE) })
+        Ok(Self {
+            upstreams,
+            blocklist,
+            private_zones: config.private_zone.clone(),
+            health,
+            cache: Mutex::new(HashMap::new()),
+            last: AtomicUsize::new(NONE),
+        })
+    }
+
+    pub(crate) fn private_zone(&self, name: &str) -> Option<&config::PrivateZone> {
+        self.private_zones.iter().find(|zone| dns::under_suffix(name, &zone.suffix))
     }
 
     pub(crate) fn blocks(&self, name: &str) -> bool {

@@ -88,8 +88,12 @@ fn private_reverse(name: &str) -> bool {
 
 /// Nom propre au réseau local : jamais envoyé aux serveurs publics, jamais signalé.
 /// `domain` : domaine annoncé par le réseau (option DHCP), s'il y en a un.
+pub fn under_suffix(name: &str, suffix: &str) -> bool {
+    name == suffix || name.strip_suffix(suffix).is_some_and(|prefix| prefix.ends_with('.'))
+}
+
 pub fn is_local(name: &str, domain: Option<&str>) -> bool {
-    let under = |suffix: &str| name == suffix || name.ends_with(&format!(".{suffix}"));
+    let under = |suffix: &str| under_suffix(name, suffix);
     (name != "." && !name.contains('.'))
         || LOCAL_SUFFIXES.iter().any(|s| under(s))
         || domain.is_some_and(|d| !d.is_empty() && under(d))

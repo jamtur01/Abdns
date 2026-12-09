@@ -24,6 +24,8 @@ pub struct Config {
     pub local_fallback: bool,
     /// Liste facultative de suffixes bloqués sur le poste.
     pub blocklist_file: Option<PathBuf>,
+    #[serde(default)]
+    pub private_zone: Vec<PrivateZone>,
     /// État et consigne de mode.
     #[serde(default = "default_state_dir")]
     pub state_dir: PathBuf,
@@ -33,6 +35,16 @@ pub struct Config {
     /// macOS : services réseau dont le DNS est réglé sur le relais (sans objet sous Linux).
     #[serde(default = "default_network_services")]
     pub network_services: Vec<String>,
+}
+
+/// Transfert d'un suffixe vers un seul DNS sur le réseau local configuré.
+#[derive(Deserialize, Clone, PartialEq, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct PrivateZone {
+    pub suffix: String,
+    pub resolver: SocketAddr,
+    pub gateway: IpAddr,
+    pub network_domain: String,
 }
 
 /// Serveur DoH : `url` complète, ou préfixe auquel s'ajoute le jeton de `token_file`.
@@ -119,7 +131,7 @@ impl Config {
     }
 
     pub fn parse(text: &str) -> Result<Self> {
-        let config: Self = toml::from_str(text)?;
+        let mut config: Self = toml::from_str(text)?;
         ensure!(!config.listen.is_empty(), "listen: at least one address is required");
         ensure!(!config.server.is_empty(), "at least one [[server]] is required");
         for server in &config.server {
@@ -133,8 +145,26 @@ impl Config {
                 ensure!(url.query().is_none() && server.url.ends_with('/'), "{}: url must end with / when token_file is set", server.name);
             }
         }
+        validate_private_zones(&mut config.private_zone, &config.listen)?;
         Ok(config)
     }
+}
+
+fn validate_private_zones(zones: &mut [PrivateZone], listen: &[SocketAddr]) -> Result<()> {
+    let mut suffixes = std::collections::HashSet::new();
+    for zone in zones.iter_mut() {
+        for name in [&mut zone.suffix, &mut zone.network_domain] {
+            *name = name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase();
+            ensure!(crate::blocklist::valid_suffix(name), "private_zone: invalid DNS suffix {name}");
+        }
+        ensure!(suffixes.insert(zone.suffix.clone()), "private_zone: duplicate suffix {}", zone.suffix);
+        let ip = zone.resolver.ip().to_canonical();
+        let invalid = ip.is_unspecified() || ip.is_multicast() || ip.is_loopback();
+        ensure!(!invalid && zone.resolver.port() != 0, "private_zone: invalid resolver for {}", zone.suffix);
+        ensure!(!listen.contains(&zone.resolver), "private_zone: resolver is a relay listener");
+    }
+    zones.sort_by_key(|zone| std::cmp::Reverse(zone.suffix.len()));
+    Ok(())
 }
 
 pub fn valid_token(token: &str) -> bool {
@@ -171,6 +201,12 @@ mod tests {
 
     #[test]
     fn invalid_configs() {
+        let private = concat!(
+            include_str!("../config.example.toml"),
+            "\n[[private_zone]]\nsuffix = \"internal.example\"\n",
+            "resolver = \"127.0.0.1:53\"\ngateway = \"192.168.1.1\"\nnetwork_domain = \"home.arpa\"\n"
+        );
+        assert!(Config::parse(private).is_err());
         assert!(Config::parse("local_fallback = true\n").is_err());
         assert!(Config::parse("[[server]]\nname = \"a\"\nurl = \"https://dns.example.com/dns-query\"\n").is_err());
         assert!(Config::parse("[[server]]\nname = \"a\"\nurl = \"https://dns.example.com/q\"\nip = \"203.0.113.5\"\n").is_ok());

@@ -171,6 +171,16 @@ url = "https://1.1.1.1/dns-query"
 
 Le tableau complet des clés est dans le [README anglais](README.md#configuration). Google et Cloudflare ne sont que des exemples connus ; parmi les secours sans journaux ni filtre : [Mullvad DNS](https://mullvad.net/fr/help/dns-over-https-and-dns-over-tls) (`https://dns.mullvad.net/dns-query`, `194.242.2.2`), [DNS.SB](https://dns.sb) (`https://doh.dns.sb/dns-query`, `185.222.222.222`) et [Digitale Gesellschaft](https://www.digitale-gesellschaft.ch/dns/) (`https://dns.digitale-gesellschaft.ch/dns-query`, `185.95.218.42`).
 
+### Zones DNS privées
+
+Une règle `[[private_zone]]` envoie un suffixe et ses sous-domaines vers un seul
+résolveur. La passerelle active et le domaine DHCP doivent correspondre. Ces
+indices réseau peuvent être usurpés. Le suffixe le plus précis gagne. Si le
+réseau ne correspond pas ou si le résolveur échoue, Abdns renvoie `SERVFAIL` sans
+interroger les DNS publics ou du portail. La liste de blocage reste active.
+Les routes du système, comme le DNS scindé de Tailscale, peuvent contourner le
+relais. Voir [l'exemple](README.md#private-dns-zones).
+
 ### Blocage local
 
 Réglez `blocklist_file = "/etc/abdns/blocklist.txt"` avec un suffixe de domaine

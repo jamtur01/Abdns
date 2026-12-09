@@ -5,7 +5,7 @@
 //! réseau, sans être signalés.
 
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -44,6 +44,7 @@ impl PortalDeadline {
 /// Le réseau vu par le relais, tenu à jour par la garde.
 #[derive(Default, Clone)]
 pub struct Lan {
+    pub gateway: Option<IpAddr>,
     pub servers: Vec<SocketAddr>,
     pub domains: Vec<String>,
     pub label: String,
@@ -74,6 +75,8 @@ impl Drop for Slot {
 }
 
 enum Route {
+    Blocked,
+    Private { suffix: String, resolver: Option<SocketAddr> },
     Encrypted,
     Network(Lan, Option<String>),
 }
@@ -100,8 +103,16 @@ impl Shared {
         Some(Slot(self.clone()))
     }
 
-    fn route(&self, name: &str) -> Route {
+    fn route(&self, name: &str, resolver: &Resolver) -> Route {
+        if resolver.blocks(name) {
+            return Route::Blocked;
+        }
         let lan = self.lan.read().map(|l| l.clone()).unwrap_or_default();
+        if let Some(zone) = resolver.private_zone(name) {
+            let on_network =
+                lan.gateway == Some(zone.gateway) && lan.domains.iter().any(|domain| domain.eq_ignore_ascii_case(&zone.network_domain));
+            return Route::Private { suffix: zone.suffix.clone(), resolver: on_network.then_some(zone.resolver) };
+        }
         if dns::is_local(name, None) || lan.domains.iter().any(|domain| dns::is_local(name, Some(domain))) {
             return Route::Network(lan, None);
         }
@@ -125,10 +136,14 @@ impl Shared {
     fn resolve(&self, query: &[u8], tcp: bool) -> Option<Vec<u8>> {
         let name = dns::question(query)?;
         let resolver = self.resolver();
-        if resolver.blocks(&name) {
-            return dns::blocked(query);
-        }
-        match self.route(&name) {
+        match self.route(&name, &resolver) {
+            Route::Blocked => dns::blocked(query),
+            Route::Private { resolver, suffix } => {
+                debug_assert!(dns::under_suffix(&name, &suffix));
+                exchange(resolver?, query, tcp, NETWORK_TIMEOUT)
+                    .ok()
+                    .filter(|reply| dns::id(query).is_some_and(|id| dns::valid_response(query, reply, id)))
+            }
             Route::Encrypted => resolver.resolve(query),
             Route::Network(lan, name) => lan.servers.into_iter().find_map(|server| {
                 exchange_with(server, query, tcp, NETWORK_TIMEOUT, || {
@@ -285,7 +300,7 @@ mod tests {
 
     fn network(route: Route) -> Option<Vec<SocketAddr>> {
         match route {
-            Route::Encrypted => None,
+            Route::Encrypted | Route::Blocked | Route::Private { .. } => None,
             Route::Network(lan, _) => Some(lan.servers),
         }
     }
@@ -294,18 +309,18 @@ mod tests {
     fn routing() {
         let lan = Some(vec![SocketAddr::from(([192, 168, 1, 1], 53))]);
         let encrypted = shared(false, true);
-        assert_eq!(network(encrypted.route("example.com")), None);
-        assert_eq!(network(encrypted.route("12.1.168.192.in-addr.arpa")), lan);
-        assert_eq!(network(encrypted.route("nas.home")), lan);
-        assert_eq!(network(encrypted.route("nas.office.example")), lan);
+        assert_eq!(network(encrypted.route("example.com", &encrypted.resolver())), None);
+        assert_eq!(network(encrypted.route("12.1.168.192.in-addr.arpa", &encrypted.resolver())), lan);
+        assert_eq!(network(encrypted.route("nas.home", &encrypted.resolver())), lan);
+        assert_eq!(network(encrypted.route("nas.office.example", &encrypted.resolver())), lan);
         assert!(encrypted.clear.lock().unwrap().names.is_empty());
 
         let local = shared(true, true);
-        assert_eq!(network(local.route("example.com")), lan);
-        assert_eq!(network(local.route("printer.local")), lan);
+        assert_eq!(network(local.route("example.com", &local.resolver())), lan);
+        assert_eq!(network(local.route("printer.local", &local.resolver())), lan);
         local.lan.write().unwrap().local_until = Some(PortalDeadline::after(Duration::ZERO));
-        assert!(matches!(local.route("example.com"), Route::Encrypted));
-        assert_eq!(network(local.route("printer.local")), lan);
+        assert!(matches!(local.route("example.com", &local.resolver()), Route::Encrypted));
+        assert_eq!(network(local.route("printer.local", &local.resolver())), lan);
         assert!(local.clear.lock().unwrap().names.is_empty());
     }
 
@@ -313,7 +328,7 @@ mod tests {
     fn local_names_fail_closed_without_network_dns() {
         let shared = shared(true, false);
         assert!(shared.resolve(&dns::query(1, "nas.lan", 1), false).is_none());
-        assert!(matches!(shared.route("example.com"), Route::Encrypted));
+        assert!(matches!(shared.route("example.com", &shared.resolver()), Route::Encrypted));
     }
 
     /// Faux DNS du réseau : répond à chaque requête UDP en la renvoyant avec le bit « réponse ».
@@ -336,6 +351,31 @@ mod tests {
             }
         });
         addr
+    }
+
+    #[test]
+    fn private_zone_never_falls_through_to_portal_dns() {
+        let mut config = Config::parse(concat!(
+            include_str!("../config.example.toml"),
+            "\n[[private_zone]]\nsuffix = \"Private.Example.\"\n",
+            "resolver = \"192.168.1.1:53\"\ngateway = \"192.168.1.1\"\nnetwork_domain = \"home.arpa\"\n",
+        ))
+        .unwrap();
+        let server = fake_network_dns(false);
+        config.private_zone[0].resolver = server;
+        let shared = Shared::new(Resolver::new(&config).unwrap(), config.clear_log);
+        *shared.lan.write().unwrap() = Lan {
+            gateway: Some("192.168.1.1".parse().unwrap()),
+            servers: vec![fake_network_dns(false)],
+            local_until: Some(PortalDeadline::after(Duration::from_secs(30))),
+            ..Lan::default()
+        };
+        let query = dns::query(7, "nas.private.example", 1);
+        assert!(shared.resolve(&query, false).is_none());
+        shared.lan.write().unwrap().domains.push("home.arpa".into());
+        assert_eq!(shared.resolve(&query, false).and_then(|reply| dns::rcode(&reply)), Some(0));
+        shared.lan.write().unwrap().gateway = Some("192.168.1.2".parse().unwrap());
+        assert!(shared.resolve(&query, false).is_none());
     }
 
     fn free_udp_port() -> u16 {

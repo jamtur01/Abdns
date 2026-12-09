@@ -44,7 +44,7 @@ impl Blocklist {
     }
 }
 
-fn valid_suffix(name: &str) -> bool {
+pub(crate) fn valid_suffix(name: &str) -> bool {
     name.len() <= 253
         && name.split('.').all(|label| {
             !label.is_empty()

@@ -44,6 +44,12 @@ TOML. Only \fB[[server]]\fR is required.
 .B local_fallback
 Allow timed network DNS after detecting a captive portal (default \fBtrue\fR).
 .TP
+.B [[private_zone]]
+Forward a suffix to one private resolver when the active gateway and DHCP domain
+match. Set suffix, resolver (IP and port), gateway (IP), and network_domain.
+The longest suffix wins. Blocked names are rejected first. Private lookups
+fail locally when the resolver or configured network is unavailable.
+.TP
 .B blocklist_file
 Optional path to a local blocklist, one ASCII domain suffix per line. Blank lines and
 comments beginning with # are allowed. Reload after editing.

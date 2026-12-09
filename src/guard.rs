@@ -487,6 +487,7 @@ impl Guard {
         let lan = current
             .as_ref()
             .map(|n| Lan {
+                gateway: n.gateway.parse().ok(),
                 servers: n.dns_servers(),
                 domains: n.domains.clone(),
                 label: n.label.split_whitespace().collect::<Vec<_>>().join("_"),
@@ -580,8 +581,9 @@ impl Guard {
         let association_changed = self.system && self.network_watch.changed();
         if association_changed || now >= self.next_network {
             self.next_network = now + NETWORK_EVERY;
-            if association_changed {
-                self.set_local_mode(None);
+            if association_changed && let Ok(mut lan) = self.shared.lan.write() {
+                lan.local_until = None;
+                lan.gateway = None;
             }
             self.set_network(platform::network(&self.config), now, association_changed);
             self.reload(now, reload);

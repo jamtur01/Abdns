@@ -207,6 +207,22 @@ Manual pages: `man abdns`, `man abdnsd`. Shell completion: `abdns completions zs
 
 Notifications are shown through `osascript`: allow **Script Editor** in System Settings › Notifications. On Linux they go through `notify-send`, in the graphical session of the logged-in user.
 
+### Private DNS zones
+
+Add a `[[private_zone]]` rule to forward a suffix and its subdomains to a single DNS resolver.
+The active default gateway and DHCP domain must both match. These are network hints and can be
+spoofed, so use this with trusted networks. The longest matching suffix wins. Off-network or
+if the private resolver fails, Abdns returns `SERVFAIL` without trying public DoH or portal DNS.
+The local blocklist still applies. OS routes such as Tailscale split DNS can bypass the relay.
+
+```toml
+[[private_zone]]
+suffix = "internal.example"
+resolver = "192.168.1.1:53"
+gateway = "192.168.1.1"
+network_domain = "home.arpa"
+```
+
 ### macOS menu bar
 
 Run `make menu` with Xcode and XcodeGen to build the optional menu app, then open

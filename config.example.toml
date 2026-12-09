@@ -45,3 +45,10 @@ url = "https://1.1.1.1/dns-query"
 # name = "Mullvad"
 # url = "https://dns.mullvad.net/dns-query"
 # ip = "194.242.2.2"
+
+# Optional private suffix. Both gateway and DHCP domain must match the active network.
+# [[private_zone]]
+# suffix = "internal.example"
+# resolver = "192.168.1.1:53"
+# gateway = "192.168.1.1"
+# network_domain = "home.arpa"
