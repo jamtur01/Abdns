@@ -148,7 +148,12 @@ fn service_lifecycle() {
     let explained: serde_json::Value = serde_json::from_slice(&explained.stdout).unwrap();
     assert_eq!(explained["name"], "example.com");
     assert_eq!(explained["relay"]["route"], "encrypted");
-    assert!(!run(&config, &["explain", "bad..name"], "").status.success());
+    for name in [".", "_ldap._tcp.example.com."] {
+        assert!(run(&config, &["explain", name], "").status.success());
+    }
+    for name in ["bad..name", ".."] {
+        assert!(!run(&config, &["explain", name], "").status.success());
+    }
 
     // 3. `abdns test` interroge chaque serveur : celui-ci est muet, la commande le dit et échoue.
     let tested = run(&config, &["test"], "");
