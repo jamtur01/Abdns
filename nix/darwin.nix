@@ -11,12 +11,14 @@
 }: let
   cfg = config.services.abdns;
   package = pkgs.callPackage ./package.nix {};
+  menu = pkgs.callPackage ./menu.nix {abdns = package;};
   logDir = "/var/log/abdns";
   logFile = "${logDir}/abdns.log";
   initialFile = (pkgs.formats.toml {}).generate "abdns.toml" cfg.initialSettings;
 in {
   options.services.abdns = {
     enable = lib.mkEnableOption "abdns, encrypted DNS for this Mac";
+    menu.enable = lib.mkEnableOption "the Abdns menu app at graphical login";
     configFile = lib.mkOption {
       type = lib.types.addCheck lib.types.str (lib.hasPrefix "/");
       default = "/etc/abdns/config.toml";
@@ -43,7 +45,18 @@ in {
   };
 
   config = lib.mkIf cfg.enable {
-    environment.systemPackages = [package];
+    environment.systemPackages = [package] ++ lib.optional cfg.menu.enable menu;
+    launchd.user.agents.abdns-menu = lib.mkIf cfg.menu.enable {
+      serviceConfig = {
+        ProgramArguments = [
+          "${menu}/Applications/AbdnsMenu.app/Contents/MacOS/AbdnsMenu"
+          "--config"
+          cfg.configFile
+        ];
+        RunAtLoad = true;
+        LimitLoadToSessionType = "Aqua";
+      };
+    };
     # Rotation à 1 Mio, 3 générations compressées.
     environment.etc."newsyslog.d/abdns.conf".text = ''
       ${logFile} 600 3 1024 * Z

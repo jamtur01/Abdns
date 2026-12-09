@@ -245,11 +245,15 @@ describe different paths. App-specific DNS and interface-scoped lookups may use 
 
 ### macOS menu bar
 
-Run `make menu` with Xcode and XcodeGen to build the optional menu app, then open
-`target/menu/Build/Products/Release/AbdnsMenu.app`. The menu uses the same read-only
-status as the CLI. It shows the active interface, resolver, and whether DNS is
-encrypted, in plaintext, or outside Abdns coverage. Install and start the daemon
-separately.
+With nix-darwin, set `services.abdns.menu.enable = true;` to install the icon-bearing app
+and launch it at graphical login. You can also build the app with `nix build .#menu`
+on Apple Silicon.
+
+For an Xcode build, run `make menu` with Xcode and XcodeGen, then open
+`target/menu/Build/Products/Release/AbdnsMenu.app`. The menu displays the active
+interface, current resolver, and DNS coverage. It uses the active system CLI for
+the default nix-darwin configuration and the bundled CLI for other paths.
+Pass `--config FILE` when starting the app manually for a custom configuration.
 
 ## FAQ
 
@@ -276,12 +280,6 @@ A sudden exit such as SIGKILL bypasses DNS restoration. The machine may keep poi
 
 **Do I need Nix?**
 No. Homebrew, the release archive and `make install` work without it.
-
-### macOS menu bar
-
-Run `make menu` with Xcode and XcodeGen to build the read-only companion. It displays the
-daemon's mode, coverage, and answering resolver. Launch it with `--config FILE` if the
-daemon uses a custom configuration.
 
 ## Limitations
 

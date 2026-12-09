@@ -11,10 +11,19 @@
     systems = ["aarch64-darwin" "aarch64-linux" "x86_64-linux"];
     eachSystem = nixpkgs.lib.genAttrs systems;
   in {
-    packages = eachSystem (system: {
-      default = nixpkgs.legacyPackages.${system}.callPackage ./nix/package.nix {};
-    });
-    checks = eachSystem (system: {package = self.packages.${system}.default;});
+    packages = eachSystem (system: let
+      pkgs = nixpkgs.legacyPackages.${system};
+      abdns = pkgs.callPackage ./nix/package.nix {};
+    in
+      {default = abdns;}
+      // nixpkgs.lib.optionalAttrs (system == "aarch64-darwin") {
+        menu = pkgs.callPackage ./nix/menu.nix {inherit abdns;};
+      });
+    checks = eachSystem (system:
+      {package = self.packages.${system}.default;}
+      // nixpkgs.lib.optionalAttrs (system == "aarch64-darwin") {
+        inherit (self.packages.${system}) menu;
+      });
     darwinModules.default = import ./nix/darwin.nix;
   };
 }

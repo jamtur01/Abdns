@@ -232,11 +232,15 @@ Les notifications passent par `osascript` : autoriser **Éditeur de script** dan
 
 ### Barre des menus macOS
 
-Avec Xcode et XcodeGen, lancez `make menu` puis ouvrez
-`target/menu/Build/Products/Release/AbdnsMenu.app`. Le menu consulte le même état
-en lecture seule que la commande. Il indique l’interface active, le résolveur
-et si le DNS est chiffré, en clair ou hors de la couverture d’Abdns.
-Installez et démarrez le service séparément.
+Avec nix-darwin, activez `services.abdns.menu.enable = true;` pour installer
+l’application et la lancer à l’ouverture de session. Sur Apple Silicon, vous
+pouvez aussi construire l’application avec `nix build .#menu`.
+
+Pour une compilation Xcode, lancez `make menu` avec Xcode et XcodeGen puis ouvrez
+`target/menu/Build/Products/Release/AbdnsMenu.app`. Le menu affiche l’interface
+active, le résolveur et la couverture DNS. Il utilise la commande système pour la
+configuration nix-darwin par défaut, et la commande intégrée pour les autres
+chemins. Utilisez `--config FICHIER` pour un lancement manuel personnalisé.
 
 ## Questions fréquentes
 
@@ -263,12 +267,6 @@ Un arrêt brutal comme SIGKILL empêche la restauration du DNS. Le système peut
 
 **Faut-il Nix ?**
 Non. Homebrew, l'archive d'une version et `make install` fonctionnent sans.
-
-### Barre des menus macOS
-
-`make menu` construit le compagnon en lecture seule avec Xcode et XcodeGen. Il affiche le
-mode, la couverture et le résolveur qui répond. Utilisez `--config FICHIER` pour une
-configuration personnalisée.
 
 ## Limites
 
