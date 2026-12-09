@@ -213,6 +213,12 @@ A sudden exit such as SIGKILL bypasses DNS restoration. The machine may keep poi
 **Do I need Nix?**
 No. Homebrew, the release archive and `make install` work without it.
 
+### macOS menu bar
+
+Run `make menu` with Xcode and XcodeGen to build the read-only companion. It displays the
+daemon's mode, coverage, and answering resolver. Launch it with `--config FILE` if the
+daemon uses a custom configuration.
+
 ## Limitations
 
 - macOS and Linux for now; Windows is planned (`src/platform/`).
