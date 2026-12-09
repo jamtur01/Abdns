@@ -1,8 +1,8 @@
 {
   abdns,
-  darwin,
   darwinMinVersionHook,
   lib,
+  rcodesign,
   stdenv,
   swift,
 }:
@@ -15,15 +15,16 @@ stdenv.mkDerivation {
     fileset = ../macos/AbdnsMenu;
   };
 
-  nativeBuildInputs = [swift darwin.sigtool];
+  nativeBuildInputs = [swift rcodesign];
   buildInputs = [(darwinMinVersionHook "13.0")];
   strictDeps = true;
 
   buildPhase = ''
     runHook preBuild
-    # Swift annotates the native Darwin target with its macOS deployment version.
+    # The target below still uses the native architecture and only changes the macOS version.
     export NIX_CC_WRAPPER_SUPPRESS_TARGET_WARNING=1
     swiftc -O -parse-as-library -module-name AbdnsMenu \
+      -target "${stdenv.hostPlatform.darwinArch}-apple-macosx$MACOSX_DEPLOYMENT_TARGET" \
       -o AbdnsMenuBin AbdnsMenu/Application.swift AbdnsMenu/StatusSnapshot.swift
     runHook postBuild
   '';
@@ -42,9 +43,7 @@ stdenv.mkDerivation {
   '';
 
   postFixup = ''
-    for executable in "$out/Applications/AbdnsMenu.app/Contents/MacOS/"*; do
-      codesign --force --sign - "$executable"
-    done
+    rcodesign sign "$out/Applications/AbdnsMenu.app"
   '';
 
   meta = {
