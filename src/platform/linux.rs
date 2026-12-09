@@ -173,6 +173,7 @@ pub fn network(config: &Config) -> Option<Network> {
         scope_id,
         dns: network_dns(&interface, &lease, config),
         domains: network_domains(&interface, &lease),
+        dhcp_domain: lease_domain(&lease),
         label,
         gateway: route.gateway.unwrap_or_else(|| "-".to_owned()),
         interface,

@@ -61,6 +61,7 @@ pub(crate) fn process_alive(_pid: u32) -> bool {
 pub struct Network {
     pub interface: String,
     pub gateway: String,
+    pub dhcp_domain: Option<String>,
     /// DNS annoncés par le réseau (DHCP), jamais le relais lui-même.
     pub dns: Vec<IpAddr>,
     pub scope_id: u32,

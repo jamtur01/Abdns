@@ -45,6 +45,7 @@ impl PortalDeadline {
 #[derive(Default, Clone)]
 pub struct Lan {
     pub gateway: Option<IpAddr>,
+    pub dhcp_domain: Option<String>,
     pub servers: Vec<SocketAddr>,
     pub domains: Vec<String>,
     pub label: String,
@@ -109,8 +110,8 @@ impl Shared {
         }
         let lan = self.lan.read().map(|l| l.clone()).unwrap_or_default();
         if let Some(zone) = resolver.private_zone(name) {
-            let on_network =
-                lan.gateway == Some(zone.gateway) && lan.domains.iter().any(|domain| domain.eq_ignore_ascii_case(&zone.network_domain));
+            let on_network = lan.gateway == Some(zone.gateway)
+                && lan.dhcp_domain.as_ref().is_some_and(|domain| domain.eq_ignore_ascii_case(&zone.network_domain));
             return Route::Private { suffix: zone.suffix.clone(), resolver: on_network.then_some(zone.resolver) };
         }
         if dns::is_local(name, None) || lan.domains.iter().any(|domain| dns::is_local(name, Some(domain))) {
@@ -373,6 +374,8 @@ mod tests {
         let query = dns::query(7, "nas.private.example", 1);
         assert!(shared.resolve(&query, false).is_none());
         shared.lan.write().unwrap().domains.push("home.arpa".into());
+        assert!(shared.resolve(&query, false).is_none());
+        shared.lan.write().unwrap().dhcp_domain = Some("home.arpa".into());
         assert_eq!(shared.resolve(&query, false).and_then(|reply| dns::rcode(&reply)), Some(0));
         shared.lan.write().unwrap().gateway = Some("192.168.1.2".parse().unwrap());
         assert!(shared.resolve(&query, false).is_none());

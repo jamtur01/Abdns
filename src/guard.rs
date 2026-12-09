@@ -488,6 +488,7 @@ impl Guard {
             .as_ref()
             .map(|n| Lan {
                 gateway: n.gateway.parse().ok(),
+                dhcp_domain: n.dhcp_domain.clone(),
                 servers: n.dns_servers(),
                 domains: n.domains.clone(),
                 label: n.label.split_whitespace().collect::<Vec<_>>().join("_"),
@@ -698,6 +699,7 @@ mod tests {
         let network = Network {
             interface: "wifi".into(),
             gateway: "192.0.2.1".into(),
+            dhcp_domain: None,
             label: "Wi-Fi".into(),
             dns: vec!["192.0.2.1".parse().unwrap()],
             scope_id: 0,

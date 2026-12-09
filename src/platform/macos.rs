@@ -67,7 +67,9 @@ pub fn network(_config: &Config) -> Option<Network> {
     let packet = output("/usr/sbin/ipconfig", &["getpacket", &interface]).unwrap_or_default();
     let ports = output("/usr/sbin/networksetup", &["-listallhardwareports"]).unwrap_or_default();
     let label = hardware_port(&ports, &interface).unwrap_or(&interface).to_owned();
-    Some(Network { dns: dhcp_dns(&packet), scope_id: 0, domains: dhcp_domain(&packet).into_iter().collect(), label, interface, gateway })
+    let dhcp_domain = dhcp_domain(&packet);
+    let domains = dhcp_domain.iter().cloned().collect();
+    Some(Network { dns: dhcp_dns(&packet), scope_id: 0, dhcp_domain, domains, label, interface, gateway })
 }
 
 /// Nom du port matériel d'une interface : « Hardware Port: Wi-Fi » suivi de « Device: en0 ».
