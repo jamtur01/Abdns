@@ -299,15 +299,15 @@ impl Resolver {
         if let Some(reply) = key.as_deref().and_then(|k| self.cached(k, false)) {
             return Some(with_id(reply, query));
         }
-        let mut upstreams = self.order().into_iter().peekable();
+        let mut upstreams = self.order().into_iter();
         while let Some(index) = upstreams.next() {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 break;
             }
-            // Laisser du temps à un serveur de secours si le premier ne répond pas.
-            let backup = upstreams.peek().is_some();
-            let timeout = if backup { remaining.min(QUERY_TIMEOUT / 2) } else { remaining };
+            // Réserver une part du délai à chaque serveur encore à essayer.
+            let attempts_left = u32::try_from(upstreams.len() + 1).unwrap_or(u32::MAX);
+            let timeout = remaining / attempts_left;
             match self.exchange(index, query, timeout).await {
                 Ok(reply) => {
                     self.succeeded(index);
@@ -456,6 +456,26 @@ mod tests {
         assert_eq!(resolver.observe_probes(&[Ok((Duration::ZERO, 2)), unreachable()]), (true, None));
         assert_eq!(resolver.observe_probes(&[Ok((Duration::ZERO, 2)), Ok((Duration::ZERO, 0))]), (true, Some(1)));
         assert_eq!(resolver.active(), None);
+    }
+
+    #[test]
+    fn stalled_upstreams_leave_time_for_the_last_server() {
+        let listeners = [(); 3].map(|()| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+        let config = listeners
+            .iter()
+            .enumerate()
+            .map(|(index, listener)| {
+                let addr = listener.local_addr().unwrap();
+                format!("[[server]]\nname = \"upstream {index}\"\nurl = \"https://{addr}/dns-query\"\n")
+            })
+            .collect::<String>();
+        let resolver = Resolver::new(&Config::parse(&config).unwrap()).unwrap();
+
+        assert!(rt::block_on(resolver.resolve(&dns::query(0, "deadline.test", 1))).is_none());
+        for (index, listener) in listeners.iter().enumerate() {
+            listener.set_nonblocking(true).unwrap();
+            assert!(listener.accept().is_ok(), "upstream {index} was not attempted");
+        }
     }
 
     #[test]

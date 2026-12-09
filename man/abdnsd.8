@@ -11,7 +11,8 @@ abdnsd \- encrypted DNS client of this computer, with captive portal support
 listens on 127.0.0.1:53 and [::1]:53 by default and points the system DNS to itself.
 Ordinary cache misses go to the configured DNS-over-HTTPS servers in preference order.
 Servers in backoff are tried after healthy servers if needed. Attempts share a 1.75-second
-time budget per query. If no server returns a usable DNS message within that budget,
+time budget per query. Each attempt gets a share of the remaining time.
+If no server returns a usable DNS message within that budget,
 Abdns serves an eligible cached answer up to one day after expiry or returns SERVFAIL.
 .PP
 Names of the local network (\fI.local\fR, \fI.lan\fR, \fI.home.arpa\fR, the DHCP domain,
