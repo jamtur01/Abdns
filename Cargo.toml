@@ -24,6 +24,9 @@ tower-service = "0.3"
 url = "2"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
+[target."cfg(unix)".dependencies]
+libc = "0.2"
+
 # Taille avant vitesse : 4,3 → 2,2 Mio, vitesse identique au banc (`make bench`). Pas de
 # `panic = "abort"` : une panique ne doit coûter que la requête en cours, pas tout le service.
 [profile.release]

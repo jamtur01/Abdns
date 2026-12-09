@@ -161,10 +161,14 @@ Pour retirer le service nix-darwin, définissez `services.abdns.enable = false;`
 Si votre résolveur protège son adresse DoH par un chemin secret (`https://203.0.113.5/dns-query/<jeton>`), gardez le jeton hors de la configuration : le serveur reçoit une `url` terminée par `/` et un `token_file`, puis :
 
 ```sh
-printf '%s' 'https://203.0.113.5/dns-query/<jeton>' | sudo abdns token
+sudo abdns token
 ```
 
-La commande crée les nouveaux fichiers de jeton avec le mode 0600. Gardez les fichiers existants accessibles à la racine seule. Les erreurs DoH omettent l'adresse. Après une rotation, lancez `sudo abdns reload` pour relire le jeton.
+Collez le jeton ou l'adresse complète et appuyez sur Entrée. Sur macOS et Linux, la
+saisie est masquée dans le terminal. La commande accepte aussi une ligne via un tube
+et demande une relecture si Abdns tourne. Les nouveaux fichiers de jeton ont le mode
+0600. Gardez les fichiers existants accessibles à la racine seule. Les erreurs DoH
+omettent l'adresse.
 
 ## Configuration
 

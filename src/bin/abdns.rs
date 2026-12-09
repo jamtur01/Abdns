@@ -2,7 +2,7 @@
 //! configuration, montre les journaux ; installe le service quand aucun gestionnaire de
 //! paquets ne s'en charge.
 
-use std::io::{Read, Write};
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 use abdns::config::{self, Config};
@@ -21,7 +21,7 @@ const USAGE: &str = "Usage: abdns [--config FILE] [--json] <command>
   reload                       read the configuration again now (administrators)
   check                        validate the configuration file, like sshd -t
   logs [-f] [-n LINES]         show the service log (-f: follow)
-  token [SERVER]               store a server token read from standard input (as root)
+  token [SERVER]               store a server token pasted or piped as one line (as root)
   install                      install and start abdnsd without a package manager (as root, macOS and Linux)
   uninstall                    stop and remove abdnsd, restore the network DNS (as root, macOS and Linux)
   completions bash|zsh|fish    print a shell completion script
@@ -172,9 +172,12 @@ fn store_token(config: &Config, server: Option<&str>) -> Result<()> {
         _ => bail!("several servers have a token_file: name one (abdns token \"NAME\")"),
     };
     let path = target.token_file.as_ref().context("token_file")?;
-    let mut input = String::new();
-    std::io::stdin().read_to_string(&mut input)?;
-    let token = input.trim().rsplit('/').next().unwrap_or_default();
+    if cfg!(unix) && std::io::stdin().is_terminal() {
+        eprint!("{} ", say(config.language, "Paste the URL or token, then Enter:", "Collez l'adresse ou le jeton, puis Entrée :"));
+        std::io::stderr().flush()?;
+    }
+    let input = platform::read_secret_line().context("cannot read token from standard input")?;
+    let token = input.trim().trim_end_matches('/').rsplit('/').next().unwrap_or_default();
     ensure!(config::valid_token(token), "no valid token on standard input");
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -188,6 +191,11 @@ fn store_token(config: &Config, server: Option<&str>) -> Result<()> {
         .and_then(|mut f| f.write_all(format!("{token}\n").as_bytes()))
         .with_context(|| format!("cannot write {}", path.display()))?;
     println!("{}", Text(config.language).token_saved(&path.display().to_string()));
+    let socket = control::socket_path(config);
+    if socket.exists() {
+        control::request(&socket, &Request::Reload).context("token saved, but could not request a reload from abdnsd")?;
+        println!("{}", say(config.language, "abdnsd reload requested", "relecture demandée à abdnsd"));
+    }
     Ok(())
 }
 

@@ -170,7 +170,7 @@ fn token_config(dir: &Dir, servers: &[(&str, bool)]) -> std::path::PathBuf {
 fn token_is_extracted_from_a_full_url_and_stored_privately() {
     let dir = Dir::new("token");
     let config = token_config(&dir, &[("mine", true)]);
-    let out = run(&config, &["token"], "https://203.0.113.5/dns-query/abcdefghijklmnop0123456789\n");
+    let out = run(&config, &["token"], "https://203.0.113.5/dns-query/abcdefghijklmnop0123456789\nignored second line\n");
     assert!(out.status.success(), "{}", text(&out.stderr));
     let file = dir.path("mine.token");
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "abcdefghijklmnop0123456789\n");

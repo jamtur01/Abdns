@@ -46,8 +46,9 @@ Validate the configuration file and list the servers in order, like \fBsshd \-t\
 Show the service log; \fB\-f\fR follows it.
 .TP
 .BR token " [" \fIserver\fR ]
-Store the secret path segment of a server's DoH URL, read from standard input, in that server's
-\fBtoken_file\fR (mode 0600). Accepts the token alone or the full URL. As root.
+Store the secret path segment of a server's DoH URL, read as one line from standard input, in that server's
+\fBtoken_file\fR (mode 0600 for new files). Accepts the token alone or the full URL.
+Terminal input is hidden on macOS and Linux. Requests a reload when the service is running. As root.
 .TP
 .BR install " / " uninstall
 Install and start, or stop and remove, abdnsd as a launchd or systemd service

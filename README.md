@@ -159,10 +159,13 @@ To remove the nix-darwin service, set `services.abdns.enable = false;` and apply
 If your resolver protects its DoH endpoint with a secret path (`https://203.0.113.5/dns-query/<token>`), keep the token out of the configuration: give the server a `url` ending with `/` and a `token_file`, then:
 
 ```sh
-printf '%s' 'https://203.0.113.5/dns-query/<token>' | sudo abdns token
+sudo abdns token
 ```
 
-The command creates new token files with mode 0600. Keep existing token files root-only. DoH errors omit the URL. After rotating a token, run `sudo abdns reload` to read it again.
+Paste the token or full URL and press Enter. On macOS and Linux, terminal input is
+hidden. The command also accepts one line from a pipe and requests a reload if Abdns
+is running. New token files use mode 0600. Keep existing token files root-only. DoH
+errors omit the URL.
 
 ## Configuration
 

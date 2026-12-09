@@ -4,6 +4,24 @@
 
 use std::net::{IpAddr, SocketAddr, SocketAddrV6};
 
+#[cfg(unix)]
+mod tty;
+#[cfg(unix)]
+pub use tty::read_secret_line;
+
+#[cfg(not(unix))]
+pub fn read_secret_line() -> std::io::Result<String> {
+    use std::io::{self, IsTerminal};
+
+    let stdin = io::stdin();
+    if stdin.is_terminal() {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "pipe the token on this platform"));
+    }
+    let mut line = String::new();
+    stdin.read_line(&mut line)?;
+    Ok(line)
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod dns_journal;
 

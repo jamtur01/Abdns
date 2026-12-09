@@ -177,9 +177,20 @@ fn service_lifecycle() {
 
     // 5. `abdns reload` relit la configuration tout de suite : un nouveau nom de serveur apparaît.
     write_config(&dir, port, "renamed");
+    let token_path = dir.path("fixture-token");
+    std::fs::write(&token_path, "fixture-token-before-123456\n").unwrap();
+    let text = std::fs::read_to_string(&config).unwrap().replace("/dns-query\"", "/dns-query/\"");
+    std::fs::write(&config, format!("{text}\ntoken_file = {token_path:?}\n")).unwrap();
     assert!(run(&config, &["reload"], "").status.success());
-    wait_for(10, || log(&stderr).contains("configuration reloaded; servers: renamed").then_some(())).expect("reloaded");
+    let reloaded = "configuration reloaded; servers: renamed";
+    wait_for(10, || log(&stderr).contains(reloaded).then_some(())).expect("reloaded");
     wait_for(15, || status(&config).filter(|s| s["servers"][0]["name"] == "renamed")).expect("new server in status");
+    let previous_reloads = log(&stderr).matches(reloaded).count();
+    let token = run(&config, &["token", "renamed"], "fixture-token-after-123456\n");
+    assert!(token.status.success(), "{}", String::from_utf8_lossy(&token.stderr));
+    assert!(String::from_utf8_lossy(&token.stdout).contains("reload requested"));
+    wait_for(10, || (log(&stderr).matches(reloaded).count() > previous_reloads).then_some(()))
+        .expect("the daemon reloads after writing the token");
 
     // 6. Une configuration invalide est ignorée (relue d'après la date du fichier), l'ancienne reste.
     std::fs::write(&config, "this is [ not valid").unwrap();
