@@ -70,13 +70,13 @@ final class StatusMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func refreshStatus() {
         guard !refreshing else { return }
-        guard let cli = Bundle.main.url(forAuxiliaryExecutable: "abdns") else {
-            update(.unavailable, snapshot: nil)
-            return
-        }
         let args = CommandLine.arguments
         let config = args.firstIndex(of: "--config").flatMap { index in
             args.indices.contains(index + 1) ? args[index + 1] : nil
+        }
+        guard let cli = StatusSnapshot.executable(in: .main, config: config) else {
+            update(.unavailable, snapshot: nil)
+            return
         }
         refreshing = true
         Task { [weak self] in
