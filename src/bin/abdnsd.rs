@@ -25,8 +25,39 @@ fn notify_failure(config: &Config, error: &anyhow::Error) {
     }
 }
 
+#[cfg(unix)]
+fn lock_system_dns(path: &Path) -> Result<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    const LOCK_EX: i32 = 2;
+    const LOCK_NB: i32 = 4;
+    unsafe extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| format!("cannot open DNS ownership lock {}", path.display()))?;
+    // SAFETY: the File owns a valid descriptor for the lifetime of the lock.
+    if unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) } != 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::WouldBlock {
+            anyhow::bail!("another abdnsd instance already manages system DNS");
+        }
+        return Err(error).context("cannot lock system DNS ownership");
+    }
+    Ok(file)
+}
+
 fn run(config_path: &Path, system: bool) -> Result<()> {
     let config = Config::read(config_path)?;
+    #[cfg(unix)]
+    let _system_lock = system.then(|| lock_system_dns(Path::new("/var/run/abdns-system.lock"))).transpose()?;
     ensure!(
         !system || config.listen.iter().all(|addr| addr.port() == 53),
         "system DNS requires listen on port 53; use --no-system to test other ports"
@@ -42,9 +73,12 @@ fn run(config_path: &Path, system: bool) -> Result<()> {
     if system {
         // Le panic hook restaure les réglages que ce processus a modifiés.
         let config = config.clone();
+        let owner = std::thread::current().id();
         let default = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            platform::set_system_dns(&config, false).ok();
+            if std::thread::current().id() == owner {
+                platform::set_system_dns(&config, false).ok();
+            }
             default(info);
         }));
     }
@@ -130,4 +164,17 @@ fn main() -> Result<()> {
         }
     }
     run(&config_path, system)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    #[test]
+    fn only_one_instance_owns_system_dns() {
+        let path = std::env::temp_dir().join(format!("abdns-lock-test-{}", std::process::id()));
+        let owner = super::lock_system_dns(&path).unwrap();
+        assert!(super::lock_system_dns(&path).is_err());
+        drop(owner);
+        drop(super::lock_system_dns(&path).unwrap());
+        std::fs::remove_file(path).unwrap();
+    }
 }
