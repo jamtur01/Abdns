@@ -1,9 +1,10 @@
 # fish completion for abdns
-set -l commands status test mode reload check logs token install uninstall completions version help
+set -l commands status explain test mode reload check logs token install uninstall completions version help
 complete -c abdns -f
 complete -c abdns -l config -r -F -d 'configuration file'
 complete -c abdns -l json -d 'machine-readable output'
 complete -c abdns -n "not __fish_seen_subcommand_from $commands" -a status -d 'mode, servers, network, names sent in clear'
+complete -c abdns -n "not __fish_seen_subcommand_from $commands" -a explain -d 'show which resolver would handle a name'
 complete -c abdns -n "not __fish_seen_subcommand_from $commands" -a test -d 'query every server now'
 complete -c abdns -n "not __fish_seen_subcommand_from $commands" -a mode -d 'force a mode'
 complete -c abdns -n "not __fish_seen_subcommand_from $commands" -a reload -d 'read the configuration again'

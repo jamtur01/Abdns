@@ -13,7 +13,7 @@
 
 reqwest 0.13 : `rustls` est le TLS par défaut, avec aws-lc-rs ; `rustls-no-provider` laisse choisir ring (ancien `rustls-tls`), les options de certificats racines ont disparu au profit de `rustls-platform-verifier`, et `system-proxy` n'est pas activé (aucun proxy du système n'est utilisé).
 
-Outils système macOS appelés : `route`, `ipconfig`, `networksetup`, `osascript`, `launchctl`, `stat`, `open`.
+Outils système macOS appelés : `route`, `ipconfig`, `scutil`, `networksetup`, `osascript`, `launchctl`, `stat`, `open`.
 
 Outils système Linux appelés : `ip`, `resolvectl` (systemd-resolved), `nmcli` (NetworkManager, facultatif), `systemctl`, `loginctl`, `runuser`, `id`, `journalctl`, `notify-send` (libnotify), `xdg-open` (xdg-utils).
 

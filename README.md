@@ -223,6 +223,14 @@ gateway = "192.168.1.1"
 network_domain = "home.arpa"
 ```
 
+### Explain DNS routing
+
+`abdns explain host.internal.example` shows the daemon's current policy for that name
+without making a DNS query. Add `--json` for structured output. The command requires access
+to the running daemon's control socket. On macOS it also reports the best matching supplemental
+resolver from the system DNS configuration, such as Tailscale. The system and relay results
+describe different paths. App-specific DNS and interface-scoped lookups may use other routes.
+
 ### macOS menu bar
 
 Run `make menu` with Xcode and XcodeGen to build the optional menu app, then open

@@ -21,6 +21,10 @@ when encrypted servers are unreachable. Local names use the network DNS in every
 Daemon liveness, active interface DNS coverage, routing mode, servers, and plaintext summary.
 Readable by every user.
 .TP
+.B explain NAME
+Show the relay policy without querying DNS. On macOS also show matching
+supplemental resolver configuration. Requires access to the daemon's socket.
+.TP
 .B test
 Query every server now and print its response time. Exits with status 1 if one fails.
 .TP

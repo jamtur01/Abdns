@@ -26,7 +26,7 @@ fn output(program: &str, args: &[&str]) -> Option<String> {
 
 /// Valeur d'une ligne « clé: valeur » de `route -n get default`.
 fn field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
-    text.lines().find_map(|l| l.trim().strip_prefix(key)?.strip_prefix(':').map(str::trim))
+    text.lines().find_map(|l| l.trim().strip_prefix(key)?.trim_start().strip_prefix(':').map(str::trim))
 }
 
 /// Option d'un bail DHCP affiché par `ipconfig getpacket` : « nom (type): valeur ».
@@ -70,6 +70,49 @@ pub fn network(_config: &Config) -> Option<Network> {
     let dhcp_domain = dhcp_domain(&packet);
     let domains = dhcp_domain.iter().cloned().collect();
     Some(Network { dns: dhcp_dns(&packet), scope_id: 0, dhcp_domain, domains, label, interface, gateway })
+}
+
+/// Décrit le résolveur supplémentaire qui correspond au suffixe le plus précis.
+pub fn supplemental_dns(name: &str) -> serde_json::Value {
+    let Some(text) = output("/usr/sbin/scutil", &["--dns"]) else {
+        return serde_json::json!({ "route": "unknown" });
+    };
+    supplemental_dns_in(&text, name).unwrap_or_else(|| serde_json::json!({ "route": "no_supplemental_match" }))
+}
+
+fn supplemental_dns_in(text: &str, name: &str) -> Option<serde_json::Value> {
+    let primary = text.split("DNS configuration (for scoped queries)").next().unwrap_or("");
+    let mut best = None;
+    let mut matches = Vec::new();
+    for section in primary.split("resolver #").skip(1) {
+        if !field(section, "flags").is_some_and(|flags| flags.split(',').any(|f| f.trim() == "Supplemental")) {
+            continue;
+        }
+        let Some(domain) = field(section, "domain") else { continue };
+        let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+        if !crate::dns::under_suffix(name, &domain) {
+            continue;
+        }
+        let order = field(section, "order").and_then(|s| s.parse::<u32>().ok());
+        let rank = (domain.len(), std::cmp::Reverse(order.unwrap_or(u32::MAX)));
+        if best.is_some_and(|current| rank < current) {
+            continue;
+        }
+        if best.is_some_and(|current| rank > current) {
+            matches.clear();
+        }
+        best = Some(rank);
+        let nameservers: Vec<_> = section
+            .lines()
+            .filter_map(|line| {
+                let (key, value) = line.trim().split_once(':')?;
+                key.trim_end().starts_with("nameserver[").then_some(value.trim())
+            })
+            .collect();
+        let interface = field(section, "if_index").and_then(|s| s.split_once('(')?.1.strip_suffix(')'));
+        matches.push(serde_json::json!({ "suffix": domain, "nameservers": nameservers, "interface": interface }));
+    }
+    best.map(|_| serde_json::json!({ "route": "supplemental", "resolvers": matches }))
 }
 
 /// Nom du port matériel d'une interface : « Hardware Port: Wi-Fi » suivi de « Device: en0 ».
@@ -309,6 +352,38 @@ pub fn uninstall(config: Option<&Config>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn supplemental_resolvers_pick_the_most_specific_suffix_and_order() {
+        let text = "
+DNS configuration
+resolver #1
+  domain : example.com.
+  nameserver[0] : 192.0.2.1
+  flags : Supplemental, Request A records
+  order : 1
+resolver #2
+  domain : vpn.example.com.
+  nameserver[0] : 100.100.100.100
+  if_index : 28 (utun5)
+  flags : Supplemental
+  order : 2
+resolver #3
+  domain : vpn.example.com.
+  nameserver[0] : 192.0.2.3
+  flags : Supplemental
+  order : 3
+DNS configuration (for scoped queries)
+resolver #1
+  domain : host.vpn.example.com.
+  flags : Supplemental
+  order : 0";
+        let route = supplemental_dns_in(text, "host.vpn.example.com").unwrap();
+        assert_eq!(route["resolvers"].as_array().unwrap().len(), 1);
+        assert_eq!(route["resolvers"][0]["nameservers"][0], "100.100.100.100");
+        assert_eq!(route["resolvers"][0]["interface"], "utun5");
+        assert!(supplemental_dns_in(text, "notexample.com").is_none());
+    }
 
     #[test]
     fn default_route() {

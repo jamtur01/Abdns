@@ -27,6 +27,7 @@ use crate::{logbook, platform};
 #[serde(tag = "command", rename_all = "lowercase")]
 pub enum Request {
     Status,
+    Explain { name: String },
     Mode { mode: String },
     Reload,
     Test,
@@ -98,6 +99,11 @@ fn test(shared: &Shared) -> Value {
 pub fn answer(request: Request, config: &Config, shared: &Shared, signals: &Signals) -> Result<Value> {
     match request {
         Request::Status => status(config),
+        Request::Explain { name } => {
+            let name = name.strip_suffix('.').unwrap_or(&name).to_ascii_lowercase();
+            anyhow::ensure!(crate::blocklist::valid_suffix(&name), "expected an ASCII DNS name");
+            Ok(json!({ "name": name, "relay": shared.explain(&name) }))
+        }
         Request::Mode { mode } => set_mode(config, signals, &mode),
         Request::Reload => {
             signals.reload.store(true, Ordering::SeqCst);

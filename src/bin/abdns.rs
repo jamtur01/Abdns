@@ -15,6 +15,7 @@ use serde_json::Value;
 
 const USAGE: &str = "Usage: abdns [--config FILE] [--json] <command>
   status                       mode, servers, network, names sent in clear
+  explain NAME                 show system DNS and the relay policy for a name
   test                         query every server now and show its response time
   mode auto|encrypted|local    select automatic, encrypted, or temporary portal DNS (administrators); auto by default
   reload                       read the configuration again now (administrators)
@@ -98,6 +99,23 @@ fn print_status(lang: Lang, status: &Value) {
     }
     println!("{:<12}{}", say(lang, "Names", "Domaines"), status["clear_names"]);
     println!("{:<12}{}", say(lang, "Checked", "Contrôle"), status["checked"].as_str().unwrap_or("-"));
+}
+
+fn explain(config: &Config, name: &str, json: bool) -> Result<()> {
+    let mut result = ask(config, &Request::Explain { name: name.to_owned() })?;
+    #[cfg(target_os = "macos")]
+    let system = platform::supplemental_dns(result["name"].as_str().context("missing DNS name")?);
+    #[cfg(not(target_os = "macos"))]
+    let system = serde_json::json!({ "route": "uninspected" });
+    result["system"] = system;
+    if json {
+        println!("{result:#}");
+    } else {
+        println!("{}", result["name"].as_str().unwrap_or(name));
+        println!("{}: {}", say(config.language, "System resolver", "Résolveur du système"), result["system"]);
+        println!("{}: {}", say(config.language, "If sent to Abdns", "Si envoyé à Abdns"), result["relay"]);
+    }
+    Ok(())
 }
 
 fn print_test(results: &Value) {
@@ -222,6 +240,7 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        ["explain", name] => explain(&read()?, name, json),
         ["test"] => {
             let config = read()?;
             let results = ask(&config, &Request::Test)?;

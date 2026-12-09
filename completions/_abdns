@@ -5,6 +5,7 @@ _abdns() {
     local -a commands
     commands=(
         'status:mode, servers, network, names sent in clear'
+        'explain:show which resolver would handle a name'
         'test:query every server now and show its response time'
         'mode:force a mode (auto, encrypted, local)'
         'reload:read the configuration again now'

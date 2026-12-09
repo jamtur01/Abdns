@@ -171,6 +171,15 @@ url = "https://1.1.1.1/dns-query"
 
 Le tableau complet des clés est dans le [README anglais](README.md#configuration). Google et Cloudflare ne sont que des exemples connus ; parmi les secours sans journaux ni filtre : [Mullvad DNS](https://mullvad.net/fr/help/dns-over-https-and-dns-over-tls) (`https://dns.mullvad.net/dns-query`, `194.242.2.2`), [DNS.SB](https://dns.sb) (`https://doh.dns.sb/dns-query`, `185.222.222.222`) et [Digitale Gesellschaft](https://www.digitale-gesellschaft.ch/dns/) (`https://dns.digitale-gesellschaft.ch/dns-query`, `185.95.218.42`).
 
+### Expliquer le routage DNS
+
+`abdns explain host.internal.example` affiche la politique du service sans lancer
+de requête DNS. Ajoutez `--json` pour obtenir un résultat structuré. Il faut
+pouvoir accéder à la socket de commande. Sur macOS, la commande indique aussi
+le résolveur supplémentaire qui correspond au nom, par exemple Tailscale.
+Les requêtes propres à une application ou liées à une interface peuvent
+prendre une autre route.
+
 ### Zones DNS privées
 
 Une règle `[[private_zone]]` envoie un suffixe et ses sous-domaines vers un seul

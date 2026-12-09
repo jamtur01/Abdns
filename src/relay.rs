@@ -123,6 +123,20 @@ impl Shared {
         Route::Encrypted
     }
 
+    pub(crate) fn explain(&self, name: &str) -> serde_json::Value {
+        use serde_json::json;
+
+        match self.route(name, &self.resolver()) {
+            Route::Blocked => json!({ "route": "blocked" }),
+            Route::Private { suffix, resolver } => {
+                json!({ "route": "private", "suffix": suffix, "resolver": resolver })
+            }
+            Route::Network(lan, None) => json!({ "route": "local", "resolvers": lan.servers }),
+            Route::Network(lan, Some(_)) => json!({ "route": "portal", "resolvers": lan.servers }),
+            Route::Encrypted => json!({ "route": "encrypted" }),
+        }
+    }
+
     fn record_clear(&self, network: &str, name: &str) {
         if let Ok(mut clear) = self.clear.lock() {
             logbook::clear_name(&clear.path, network, name);

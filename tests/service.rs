@@ -143,6 +143,13 @@ fn service_lifecycle() {
     assert!(human.status.success());
     assert!(String::from_utf8_lossy(&human.stdout).contains("✗ dead"));
 
+    let explained = run(&config, &["--json", "explain", "Example.COM."], "");
+    assert!(explained.status.success(), "{}", String::from_utf8_lossy(&explained.stderr));
+    let explained: serde_json::Value = serde_json::from_slice(&explained.stdout).unwrap();
+    assert_eq!(explained["name"], "example.com");
+    assert_eq!(explained["relay"]["route"], "encrypted");
+    assert!(!run(&config, &["explain", "bad..name"], "").status.success());
+
     // 3. `abdns test` interroge chaque serveur : celui-ci est muet, la commande le dit et échoue.
     let tested = run(&config, &["test"], "");
     assert_eq!(tested.status.code(), Some(1));
