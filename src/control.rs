@@ -95,13 +95,21 @@ fn test(shared: &Shared) -> Value {
     )
 }
 
+fn explain_name(name: &str) -> bool {
+    name.len() <= 253
+        && name.split('.').all(|label| {
+            !label.is_empty() && label.len() <= 63 && label.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
+        })
+}
+
 /// Réponse à une requête, quel que soit le canal (socket Unix, canal nommé sous Windows).
 pub fn answer(request: Request, config: &Config, shared: &Shared, signals: &Signals) -> Result<Value> {
     match request {
         Request::Status => status(config),
         Request::Explain { name } => {
-            let name = name.strip_suffix('.').unwrap_or(&name).to_ascii_lowercase();
-            anyhow::ensure!(crate::blocklist::valid_suffix(&name), "expected an ASCII DNS name");
+            let root = name == ".";
+            let name = if root { name } else { name.strip_suffix('.').unwrap_or(&name).to_ascii_lowercase() };
+            anyhow::ensure!(root || explain_name(&name), "expected an ASCII DNS name");
             Ok(json!({ "name": name, "relay": shared.explain(&name) }))
         }
         Request::Mode { mode } => set_mode(config, signals, &mode),
