@@ -153,6 +153,7 @@ abdns.darwinModules.default
 }
 ```
 
+Au démarrage du Mac, le service attend que `/nix/store` soit monté.
 Pour retirer le service nix-darwin, définissez `services.abdns.enable = false;` puis appliquez la configuration avec `darwin-rebuild switch`.
 
 ### Chemin DoH secret (facultatif)

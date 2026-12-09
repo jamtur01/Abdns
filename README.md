@@ -151,6 +151,7 @@ abdns.darwinModules.default
 }
 ```
 
+At boot, the service waits for `/nix/store` to mount before starting.
 To remove the nix-darwin service, set `services.abdns.enable = false;` and apply your configuration with `darwin-rebuild switch`.
 
 ### A secret DoH path (optional)

@@ -61,8 +61,9 @@ in {
     environment.etc."newsyslog.d/abdns.conf".text = ''
       ${logFile} 600 3 1024 * Z
     '';
+    # `command` uses nix-darwin's /bin/wait4path wrapper for the Nix volume at boot.
+    launchd.daemons.abdns.command = lib.escapeShellArgs ["${package}/bin/abdnsd" "--config" cfg.configFile];
     launchd.daemons.abdns.serviceConfig = {
-      ProgramArguments = ["${package}/bin/abdnsd" "--config" cfg.configFile];
       RunAtLoad = true;
       KeepAlive = true;
       ThrottleInterval = 30;
