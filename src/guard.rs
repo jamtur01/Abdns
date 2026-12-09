@@ -24,7 +24,7 @@ use crate::doh::Resolver;
 use crate::i18n::Text;
 use crate::platform::{self, Network};
 use crate::relay::{Lan, PortalDeadline, Shared, exchange};
-use crate::{dns, logbook};
+use crate::{dns, logbook, write};
 
 const NETWORK_EVERY: u64 = 5;
 const CHECK_EVERY: u64 = 30;
@@ -139,7 +139,7 @@ fn portal_destination(response: &str) -> Option<String> {
                 let (key, value) = line.split_once(':')?;
                 key.eq_ignore_ascii_case("location").then_some(value.trim())
             })?;
-            let url = reqwest::Url::parse(PORTAL_PROBE).ok()?.join(location).ok()?;
+            let url = url::Url::parse(PORTAL_PROBE).ok()?.join(location).ok()?;
             (matches!(url.scheme(), "http" | "https") && url.username().is_empty() && url.password().is_none()).then(|| url.to_string())
         }
         _ => None,
@@ -273,7 +273,7 @@ impl Guard {
 
     fn set_local_mode(&self, until: Option<PortalDeadline>) {
         if let Ok(mut lan) = self.shared.lan.write() {
-            lan.local_until = until;
+            Arc::make_mut(&mut lan).local_until = until;
         }
     }
 
@@ -495,9 +495,7 @@ impl Guard {
                 ..Lan::default()
             })
             .unwrap_or_default();
-        if let Ok(mut shared) = self.shared.lan.write() {
-            *shared = lan;
-        }
+        *write(&self.shared.lan) = Arc::new(lan);
         self.network = current;
     }
 
@@ -583,6 +581,7 @@ impl Guard {
         if association_changed || now >= self.next_network {
             self.next_network = now + NETWORK_EVERY;
             if association_changed && let Ok(mut lan) = self.shared.lan.write() {
+                let lan = Arc::make_mut(&mut lan);
                 lan.local_until = None;
                 lan.gateway = None;
             }
@@ -628,7 +627,7 @@ impl Guard {
 }
 
 /// Attend qu'un serveur chiffré réponde (démarrage), au plus `secs` secondes.
-pub fn wait_encrypted(resolver: &Resolver, secs: u64, stop: &AtomicBool) -> bool {
+pub fn wait_encrypted(resolver: &Arc<Resolver>, secs: u64, stop: &AtomicBool) -> bool {
     let start = logbook::now();
     while !stop.load(Ordering::SeqCst) && logbook::now().saturating_sub(start) < secs {
         if resolver.probe(&probe_name()).0 {

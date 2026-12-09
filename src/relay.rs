@@ -4,18 +4,19 @@
 //! Les noms du réseau local (`nas.lan`, inverse de 192.168.x.x…) vont toujours au DNS du
 //! réseau, sans être signalés.
 
-use std::io::{Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow, ensure};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::time::timeout;
 
 use crate::doh::Resolver;
-use crate::{dns, logbook};
+use crate::{dns, logbook, read, rt};
 
 /// Requêtes ou connexions traitées en même temps ; au-delà, les nouvelles sont ignorées
 /// (le client réessaie).
@@ -23,6 +24,7 @@ const MAX_ACTIVE: usize = 256;
 /// Taille du lot pour les notifications. Le journal couvre aussi les noms en excès.
 const MAX_PENDING: usize = 1000;
 const NETWORK_TIMEOUT: Duration = Duration::from_secs(2);
+const TCP_IDLE: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy)]
 pub struct PortalDeadline {
@@ -61,7 +63,7 @@ pub struct Clear {
 pub struct Shared {
     /// Remplacé à chaud quand la configuration change.
     pub resolver: RwLock<Arc<Resolver>>,
-    pub lan: RwLock<Lan>,
+    pub lan: RwLock<Arc<Lan>>,
     /// Domaines demandés en clair depuis le dernier relevé.
     pub clear: Mutex<Clear>,
     active: AtomicUsize,
@@ -79,21 +81,21 @@ enum Route {
     Blocked,
     Private { suffix: String, resolver: Option<SocketAddr> },
     Encrypted,
-    Network(Lan, Option<String>),
+    Network(Arc<Lan>, Option<String>),
 }
 
 impl Shared {
     pub fn new(resolver: Resolver, clear_log: PathBuf) -> Arc<Self> {
         Arc::new(Self {
             resolver: RwLock::new(Arc::new(resolver)),
-            lan: RwLock::new(Lan::default()),
+            lan: RwLock::new(Arc::default()),
             clear: Mutex::new(Clear { path: clear_log, names: Vec::new(), omitted: 0 }),
             active: AtomicUsize::new(0),
         })
     }
 
     pub fn resolver(&self) -> Arc<Resolver> {
-        self.resolver.read().map(|r| r.clone()).expect("resolver lock")
+        read(&self.resolver).clone()
     }
 
     fn slot(self: &Arc<Self>) -> Option<Slot> {
@@ -108,7 +110,7 @@ impl Shared {
         if resolver.blocks(name) {
             return Route::Blocked;
         }
-        let lan = self.lan.read().map(|l| l.clone()).unwrap_or_default();
+        let lan = read(&self.lan).clone();
         if let Some(zone) = resolver.private_zone(name) {
             let on_network = lan.gateway == Some(zone.gateway)
                 && lan.dhcp_domain.as_ref().is_some_and(|domain| domain.eq_ignore_ascii_case(&zone.network_domain));
@@ -148,50 +150,64 @@ impl Shared {
         }
     }
 
-    fn resolve(&self, query: &[u8], tcp: bool) -> Option<Vec<u8>> {
+    async fn resolve(self: &Arc<Self>, query: &[u8], tcp: bool) -> Option<Vec<u8>> {
         let name = dns::question(query)?;
         let resolver = self.resolver();
-        match self.route(&name, &resolver) {
+        self.answer(self.route(&name, &resolver), &resolver, query, tcp).await
+    }
+
+    async fn answer(self: &Arc<Self>, route: Route, resolver: &Resolver, query: &[u8], tcp: bool) -> Option<Vec<u8>> {
+        match route {
             Route::Blocked => dns::blocked(query),
-            Route::Private { resolver, suffix } => {
-                debug_assert!(dns::under_suffix(&name, &suffix));
-                exchange(resolver?, query, tcp, NETWORK_TIMEOUT).ok()
-            }
-            Route::Encrypted => resolver.resolve(query),
-            Route::Network(lan, name) => lan.servers.into_iter().find_map(|server| {
-                exchange_with(server, query, tcp, NETWORK_TIMEOUT, || {
-                    if let Some(name) = &name {
-                        self.record_clear(&lan.label, name);
+            Route::Private { resolver, .. } => exchange_with(resolver?, query, tcp, NETWORK_TIMEOUT, || {}).await.ok(),
+            Route::Encrypted => resolver.resolve(query).await,
+            Route::Network(lan, name) => {
+                for &server in &lan.servers {
+                    let mut logged = None;
+                    let reply = exchange_with(server, query, tcp, NETWORK_TIMEOUT, || {
+                        if let Some(name) = &name {
+                            let (shared, lan, name) = (self.clone(), lan.clone(), name.clone());
+                            logged = Some(tokio::task::spawn_blocking(move || shared.record_clear(&lan.label, &name)));
+                        }
+                    })
+                    .await;
+                    if let Some(logged) = logged
+                        && let Err(error) = logged.await
+                    {
+                        logbook::log(&format!("cannot record plaintext query: {error}"));
                     }
-                })
-                .ok()
-            }),
+                    if let Ok(reply) = reply {
+                        return Some(reply);
+                    }
+                }
+                None
+            }
         }
     }
 }
 
-pub fn exchange(server: SocketAddr, query: &[u8], tcp: bool, timeout: Duration) -> Result<Vec<u8>> {
-    exchange_with(server, query, tcp, timeout, || {})
+/// Requête au DNS du réseau, depuis un fil hors du runtime (garde, tests).
+pub fn exchange(server: SocketAddr, query: &[u8], tcp: bool, limit: Duration) -> Result<Vec<u8>> {
+    rt::block_on(exchange_with(server, query, tcp, limit, || {}))
 }
 
-fn exchange_with(server: SocketAddr, query: &[u8], tcp: bool, timeout: Duration, sent: impl FnOnce()) -> Result<Vec<u8>> {
-    if tcp { exchange_tcp(server, query, timeout, sent) } else { exchange_udp(server, query, timeout, sent) }
+async fn exchange_with(server: SocketAddr, query: &[u8], tcp: bool, limit: Duration, sent: impl FnOnce()) -> Result<Vec<u8>> {
+    let reply =
+        if tcp { timeout(limit, exchange_tcp(server, query, sent)).await } else { timeout(limit, exchange_udp(server, query, sent)).await };
+    reply.map_err(|_| anyhow!("{server} did not answer"))?
 }
 
-fn exchange_udp(server: SocketAddr, query: &[u8], timeout: Duration, sent: impl FnOnce()) -> Result<Vec<u8>> {
+async fn exchange_udp(server: SocketAddr, query: &[u8], sent: impl FnOnce()) -> Result<Vec<u8>> {
     let local: SocketAddr = if server.is_ipv4() { ([0, 0, 0, 0], 0).into() } else { ([0u16; 8], 0).into() };
-    let socket = UdpSocket::bind(local)?;
-    socket.connect(server)?;
+    let socket = UdpSocket::bind(local).await?;
+    socket.connect(server).await?;
     let id = dns::id(query).context("missing DNS query ID")?;
-    let deadline = Instant::now() + timeout;
-    socket.send(query)?;
+    socket.send(query).await?;
     sent();
     let mut buf = vec![0; 65_535];
     loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        anyhow::ensure!(!remaining.is_zero(), "{server} did not answer in time");
-        socket.set_read_timeout(Some(remaining))?;
-        let n = socket.recv(&mut buf).with_context(|| format!("{server} did not answer"))?;
+        let n = socket.recv(&mut buf).await.with_context(|| format!("{server} did not answer"))?;
+        // Réponse d'une autre requête : ignorée (protection contre les réponses forgées).
         if dns::valid_response(query, &buf[..n], id) {
             buf.truncate(n);
             return Ok(buf);
@@ -199,77 +215,77 @@ fn exchange_udp(server: SocketAddr, query: &[u8], timeout: Duration, sent: impl 
     }
 }
 
-fn read_frame(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
-    let mut len = [0; 2];
-    stream.read_exact(&mut len)?;
-    let mut msg = vec![0; u16::from_be_bytes(len) as usize];
-    stream.read_exact(&mut msg)?;
+async fn read_frame(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
+    let len = stream.read_u16().await?;
+    let mut msg = vec![0; usize::from(len)];
+    stream.read_exact(&mut msg).await?;
     Ok(msg)
 }
 
-fn write_frame(stream: &mut TcpStream, msg: &[u8]) -> std::io::Result<()> {
+async fn write_frame(stream: &mut TcpStream, msg: &[u8]) -> std::io::Result<()> {
     let len = u16::try_from(msg.len()).map_err(|_| std::io::Error::other("message too long"))?;
     let mut frame = Vec::with_capacity(msg.len() + 2);
     frame.extend_from_slice(&len.to_be_bytes());
     frame.extend_from_slice(msg);
-    stream.write_all(&frame)
+    stream.write_all(&frame).await
 }
 
-fn exchange_tcp(server: SocketAddr, query: &[u8], timeout: Duration, sent: impl FnOnce()) -> Result<Vec<u8>> {
-    let mut stream = TcpStream::connect_timeout(&server, timeout)?;
-    stream.set_read_timeout(Some(timeout))?;
-    stream.set_write_timeout(Some(timeout))?;
-    write_frame(&mut stream, query)?;
-    sent();
-    let reply = read_frame(&mut stream)?;
+async fn exchange_tcp(server: SocketAddr, query: &[u8], sent: impl FnOnce()) -> Result<Vec<u8>> {
+    let mut stream = TcpStream::connect(server).await?;
     let id = dns::id(query).context("missing DNS query ID")?;
-    anyhow::ensure!(dns::valid_response(query, &reply, id), "{server}: invalid DNS response");
+    write_frame(&mut stream, query).await?;
+    sent();
+    let reply = read_frame(&mut stream).await?;
+    ensure!(dns::valid_response(query, &reply, id), "{server}: invalid DNS response");
     Ok(reply)
 }
 
-fn spawn_worker(work: impl FnOnce() + Send + 'static) {
-    if let Err(error) = thread::Builder::new().spawn(work) {
-        logbook::log(&format!("cannot start DNS worker: {error}"));
-    }
-}
-
-fn serve_udp(socket: UdpSocket, shared: Arc<Shared>) {
+async fn serve_udp(socket: UdpSocket, shared: Arc<Shared>) {
     let socket = Arc::new(socket);
     let mut buf = vec![0; 65_535];
     loop {
-        let Ok((n, client)) = socket.recv_from(&mut buf) else { continue };
+        let Ok((n, client)) = socket.recv_from(&mut buf).await else { continue };
         if n < 12 {
             continue;
         }
+        let query = &buf[..n];
+        let Some(name) = dns::question(query) else {
+            if let Some(reply) = dns::servfail(query) {
+                socket.send_to(&reply, client).await.ok();
+            }
+            continue;
+        };
+        let resolver = shared.resolver();
+        let route = shared.route(&name, &resolver);
+        // Déjà en cache : réponse tout de suite, sans tâche.
+        if let Route::Encrypted = route
+            && let Some(reply) = resolver.from_cache(query)
+            && reply.len() <= dns::udp_limit(query)
+        {
+            socket.send_to(&reply, client).await.ok();
+            continue;
+        }
         let Some(slot) = shared.slot() else { continue };
-        let query = buf[..n].to_vec();
-        let (socket, shared) = (socket.clone(), shared.clone());
-        spawn_worker(move || {
-            let _slot = slot;
-            let reply = shared.resolve(&query, false).or_else(|| dns::servfail(&query));
+        let (socket, query) = (socket.clone(), query.to_vec());
+        tokio::spawn(async move {
+            let reply = slot.0.answer(route, &resolver, &query, false).await.or_else(|| dns::servfail(&query));
             // Réponse DoH plus grande que ce que le client accepte en UDP : il repassera en TCP.
             let reply = reply.and_then(|r| if r.len() > dns::udp_limit(&query) { dns::truncated(&r) } else { Some(r) });
             if let Some(reply) = reply {
-                socket.send_to(&reply, client).ok();
+                socket.send_to(&reply, client).await.ok();
             }
         });
     }
 }
 
-fn serve_tcp(listener: TcpListener, shared: Arc<Shared>) {
-    for stream in listener.incoming() {
-        let Ok(mut stream) = stream else { continue };
+async fn serve_tcp(listener: TcpListener, shared: Arc<Shared>) {
+    loop {
+        let Ok((mut stream, _)) = listener.accept().await else { continue };
         let Some(slot) = shared.slot() else { continue };
-        let shared = shared.clone();
-        spawn_worker(move || {
-            let _slot = slot;
-            let timeout = Some(Duration::from_secs(10));
-            if stream.set_read_timeout(timeout).and_then(|()| stream.set_write_timeout(timeout)).is_err() {
-                return;
-            }
-            while let Ok(query) = read_frame(&mut stream) {
-                let Some(reply) = shared.resolve(&query, true).or_else(|| dns::servfail(&query)) else { return };
-                if write_frame(&mut stream, &reply).is_err() {
+        tokio::spawn(async move {
+            while let Ok(Ok(query)) = timeout(TCP_IDLE, read_frame(&mut stream)).await {
+                let Some(reply) = slot.0.resolve(&query, true).await.or_else(|| dns::servfail(&query)) else { return };
+                if !matches!(timeout(TCP_IDLE, write_frame(&mut stream, &reply)).await, Ok(Ok(()))) {
                     return;
                 }
             }
@@ -282,14 +298,17 @@ fn serve_tcp(listener: TcpListener, shared: Arc<Shared>) {
 pub fn start(addresses: &[SocketAddr], shared: &Arc<Shared>) -> Result<()> {
     let mut sockets = Vec::new();
     for &addr in addresses {
-        let udp = UdpSocket::bind(addr).with_context(|| format!("cannot listen on UDP {addr}"))?;
-        let tcp = TcpListener::bind(addr).with_context(|| format!("cannot listen on TCP {addr}"))?;
+        let udp = std::net::UdpSocket::bind(addr).with_context(|| format!("cannot listen on UDP {addr}"))?;
+        let tcp = std::net::TcpListener::bind(addr).with_context(|| format!("cannot listen on TCP {addr}"))?;
+        udp.set_nonblocking(true)?;
+        tcp.set_nonblocking(true)?;
         sockets.push((udp, tcp));
     }
+    let _runtime = rt::handle().enter();
     for (udp, tcp) in sockets {
-        let (a, b) = (shared.clone(), shared.clone());
-        thread::spawn(move || serve_udp(udp, a));
-        thread::spawn(move || serve_tcp(tcp, b));
+        let (udp, tcp) = (UdpSocket::from_std(udp)?, TcpListener::from_std(tcp)?);
+        rt::handle().spawn(serve_udp(udp, shared.clone()));
+        rt::handle().spawn(serve_tcp(tcp, shared.clone()));
     }
     Ok(())
 }
@@ -298,19 +317,21 @@ pub fn start(addresses: &[SocketAddr], shared: &Arc<Shared>) -> Result<()> {
 mod tests {
     use super::*;
     use crate::config::Config;
+    use std::net::UdpSocket;
+    use std::thread;
 
     fn shared(local_mode: bool, lan: bool) -> Arc<Shared> {
         let config = Config::parse(include_str!("../config.example.toml")).unwrap();
         let shared = Shared::new(Resolver::new(&config).unwrap(), config.clear_log.clone());
         let local_until = local_mode.then(|| PortalDeadline::after(Duration::from_secs(300)));
-        shared.lan.write().unwrap().local_until = local_until;
+        Arc::make_mut(&mut shared.lan.write().unwrap()).local_until = local_until;
         if lan {
-            *shared.lan.write().unwrap() = Lan {
+            *shared.lan.write().unwrap() = Arc::new(Lan {
                 servers: vec![SocketAddr::from(([192, 168, 1, 1], 53))],
                 domains: vec!["home".into(), "office.example".into()],
                 local_until,
                 ..Lan::default()
-            };
+            });
         }
         shared
     }
@@ -318,7 +339,7 @@ mod tests {
     fn network(route: Route) -> Option<Vec<SocketAddr>> {
         match route {
             Route::Encrypted | Route::Blocked | Route::Private { .. } => None,
-            Route::Network(lan, _) => Some(lan.servers),
+            Route::Network(lan, _) => Some(lan.servers.clone()),
         }
     }
 
@@ -335,7 +356,7 @@ mod tests {
         let local = shared(true, true);
         assert_eq!(network(local.route("example.com", &local.resolver())), lan);
         assert_eq!(network(local.route("printer.local", &local.resolver())), lan);
-        local.lan.write().unwrap().local_until = Some(PortalDeadline::after(Duration::ZERO));
+        Arc::make_mut(&mut local.lan.write().unwrap()).local_until = Some(PortalDeadline::after(Duration::ZERO));
         assert!(matches!(local.route("example.com", &local.resolver()), Route::Encrypted));
         assert_eq!(network(local.route("printer.local", &local.resolver())), lan);
         assert!(local.clear.lock().unwrap().names.is_empty());
@@ -344,7 +365,7 @@ mod tests {
     #[test]
     fn local_names_fail_closed_without_network_dns() {
         let shared = shared(true, false);
-        assert!(shared.resolve(&dns::query(1, "nas.lan", 1), false).is_none());
+        assert!(rt::block_on(shared.resolve(&dns::query(1, "nas.lan", 1), false)).is_none());
         assert!(matches!(shared.route("example.com", &shared.resolver()), Route::Encrypted));
     }
 
@@ -381,20 +402,20 @@ mod tests {
         let server = fake_network_dns(false);
         config.private_zone[0].resolver = server;
         let shared = Shared::new(Resolver::new(&config).unwrap(), config.clear_log);
-        *shared.lan.write().unwrap() = Lan {
+        *shared.lan.write().unwrap() = Arc::new(Lan {
             gateway: Some("192.168.1.1".parse().unwrap()),
             servers: vec![fake_network_dns(false)],
             local_until: Some(PortalDeadline::after(Duration::from_secs(30))),
             ..Lan::default()
-        };
+        });
         let query = dns::query(7, "nas.private.example", 1);
-        assert!(shared.resolve(&query, false).is_none());
-        shared.lan.write().unwrap().domains.push("home.arpa".into());
-        assert!(shared.resolve(&query, false).is_none());
-        shared.lan.write().unwrap().dhcp_domain = Some("home.arpa".into());
-        assert_eq!(shared.resolve(&query, false).and_then(|reply| dns::rcode(&reply)), Some(0));
-        shared.lan.write().unwrap().gateway = Some("192.168.1.2".parse().unwrap());
-        assert!(shared.resolve(&query, false).is_none());
+        assert!(rt::block_on(shared.resolve(&query, false)).is_none());
+        Arc::make_mut(&mut shared.lan.write().unwrap()).domains.push("home.arpa".into());
+        assert!(rt::block_on(shared.resolve(&query, false)).is_none());
+        Arc::make_mut(&mut shared.lan.write().unwrap()).dhcp_domain = Some("home.arpa".into());
+        assert_eq!(rt::block_on(shared.resolve(&query, false)).and_then(|reply| dns::rcode(&reply)), Some(0));
+        Arc::make_mut(&mut shared.lan.write().unwrap()).gateway = Some("192.168.1.2".parse().unwrap());
+        assert!(rt::block_on(shared.resolve(&query, false)).is_none());
     }
 
     fn free_udp_port() -> u16 {
@@ -420,14 +441,14 @@ mod tests {
     #[test]
     fn tcp_framing_checks_response_and_identifier() {
         for (answer_id_xor, response, ok) in [(0, true, true), (1, true, false), (0, false, false)] {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let listener = rt::block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
             let addr = listener.local_addr().unwrap();
-            thread::spawn(move || {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut msg = read_frame(&mut stream).unwrap();
+            rt::handle().spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut msg = read_frame(&mut stream).await.unwrap();
                 msg[0] ^= answer_id_xor;
                 msg[2] |= u8::from(response) << 7;
-                write_frame(&mut stream, &msg).unwrap();
+                write_frame(&mut stream, &msg).await.unwrap();
             });
             let query = dns::query(0x0a0b, "example.com", 1);
             assert_eq!(exchange(addr, &query, true, Duration::from_secs(2)).is_ok(), ok);
@@ -438,12 +459,12 @@ mod tests {
     #[test]
     fn local_mode_relays_to_the_network_dns_and_reports_only_foreign_names() {
         let shared = shared(true, false);
-        *shared.lan.write().unwrap() = Lan {
+        *shared.lan.write().unwrap() = Arc::new(Lan {
             servers: vec![fake_network_dns(false)],
             domains: vec!["home".into(), "office.example".into()],
             local_until: Some(PortalDeadline::after(Duration::from_secs(300))),
             ..Lan::default()
-        };
+        });
         let log = std::env::temp_dir().join(format!("abdns-clear-{}.log", std::process::id()));
         use std::os::unix::fs::PermissionsExt;
         let rotated = log.with_extension("log.1");
@@ -497,7 +518,7 @@ mod tests {
         // Mode chiffré, serveur DoH injoignable : SERVFAIL au client, rien en clair.
         let dead = Config::parse("[[server]]\nname = \"dead\"\nurl = \"https://127.0.0.1:9/dns-query\"\n").unwrap();
         let shared = Shared::new(Resolver::new(&dead).unwrap(), dead.clear_log.clone());
-        *shared.lan.write().unwrap() = Lan { servers: vec![SocketAddr::from(([192, 0, 2, 1], 53))], ..Lan::default() };
+        *shared.lan.write().unwrap() = Arc::new(Lan { servers: vec![SocketAddr::from(([192, 0, 2, 1], 53))], ..Lan::default() });
         let listen = SocketAddr::from(([127, 0, 0, 1], free_udp_port()));
         start(&[listen], &shared).unwrap();
         let client = UdpSocket::bind("127.0.0.1:0").unwrap();

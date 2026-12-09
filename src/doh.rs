@@ -3,42 +3,76 @@
 //!
 //! Un serveur qui échoue est mis de côté (30 s, puis jusqu'à 5 min) : les requêtes suivantes
 //! passent directement au suivant, et la garde le réessaie à chaque contrôle.
+//!
+//! HTTP/2 (ou HTTP/1.1 si le serveur ne le propose pas) par hyper, sur le runtime d'`rt` : une
+//! connexion par serveur, partagée par toutes les requêtes en cours.
 
 use std::collections::HashMap;
 use std::error::Error;
-use std::io::ErrorKind::{ConnectionRefused, HostUnreachable, NetworkUnreachable};
-use std::io::{self, Read};
-use std::net::SocketAddr;
-use std::sync::Mutex;
+use std::io::{self, ErrorKind};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, ensure};
-use reqwest::blocking::Client;
-use reqwest::header::{ACCEPT, CONTENT_TYPE};
-use reqwest::redirect::Policy;
+use anyhow::{Context, Result, anyhow, ensure};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::body::Bytes;
+use hyper::header::{ACCEPT, CONTENT_TYPE};
+use hyper::{Request, Uri};
+use hyper_rustls::HttpsConnector;
+use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::client::legacy::connect::dns::Name;
+use hyper_util::rt::{TokioExecutor, TokioTimer};
 
 use crate::blocklist::Blocklist;
 use crate::config::{self, Config};
-use crate::{dns, logbook};
+use crate::{dns, lock, logbook, rt};
 
 const MEDIA_TYPE: &str = "application/dns-message";
 const QUERY_TIMEOUT: Duration = Duration::from_millis(1750);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+/// Plus grand message DNS possible : au-delà, la réponse n'en est pas une.
+const MAX_ANSWER: usize = 65_535;
 const DOWN_FIRST: u64 = 30;
 const DOWN_MAX: u64 = 300;
 const CACHE_MAX: usize = 20_000;
 /// Une réponse périmée sert encore jusqu'à un jour si aucun serveur ne répond.
 const STALE_FOR: u64 = 86_400;
 const STALE_TTL: u32 = 30;
-const MAX_DNS_MESSAGE: u64 = u16::MAX as u64;
 const NONE: usize = usize::MAX;
+
+type Https = Client<HttpsConnector<HttpConnector<Fixed>>, Full<Bytes>>;
+
+/// Adresse d'un serveur nommé, prise dans la configuration : le client HTTPS ne fait jamais de
+/// requête DNS (elle partirait en clair, ou reviendrait à abdns lui-même).
+#[derive(Clone)]
+struct Fixed(Option<IpAddr>);
+
+impl tower_service::Service<Name> for Fixed {
+    type Response = std::iter::Once<SocketAddr>;
+    type Error = std::io::Error;
+    type Future = std::future::Ready<std::io::Result<Self::Response>>;
+
+    fn poll_ready(&mut self, _: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, name: Name) -> Self::Future {
+        // Port 0 : remplacé par celui de l'adresse du serveur.
+        std::future::ready(
+            self.0.map(|ip| std::iter::once(SocketAddr::new(ip, 0))).ok_or_else(|| std::io::Error::other(format!("no ip for {name}"))),
+        )
+    }
+}
 
 struct Upstream {
     name: String,
-    url: String,
-    client: Client,
+    url: Uri,
+    client: Https,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -63,32 +97,35 @@ pub struct Resolver {
     last: AtomicUsize,
 }
 
-fn client(server: &config::Server) -> Result<Client> {
-    let mut builder = Client::builder()
-        .timeout(REQUEST_TIMEOUT)
-        .connect_timeout(CONNECT_TIMEOUT)
+fn client(server: &config::Server) -> Result<Https> {
+    let mut http = HttpConnector::new_with_resolver(Fixed(server.ip));
+    http.enforce_http(false);
+    http.set_connect_timeout(Some(CONNECT_TIMEOUT));
+    http.set_keepalive(Some(Duration::from_secs(30)));
+    http.set_nodelay(true);
+    // ring : se compile partout (Windows et musl compris) sans outil externe ; certificats
+    // vérifiés par le système (trousseau, magasin de Windows, certificats de la distribution).
+    let https = hyper_rustls::HttpsConnectorBuilder::new()
+        .with_provider_and_platform_verifier(rustls::crypto::ring::default_provider())
+        .with_context(|| format!("{}: cannot build the TLS client", server.name))?
+        .https_only()
+        .enable_all_versions()
+        .wrap_connector(http);
+    Ok(Client::builder(TokioExecutor::new())
         .pool_idle_timeout(Duration::from_secs(90))
-        .tcp_keepalive(Duration::from_secs(30))
-        .https_only(true)
-        .no_proxy()
-        .redirect(Policy::none())
-        .referer(false);
-    let url = server.endpoint()?;
-    if let (Some(ip), Some(host)) = (server.ip, url.domain()) {
-        builder = builder.resolve(host, SocketAddr::new(ip, url.port_or_known_default().unwrap_or(443)));
-    }
-    builder.build().with_context(|| format!("{}: cannot build the HTTPS client", server.name))
+        .pool_timer(TokioTimer::new())
+        .timer(TokioTimer::new())
+        .build(https))
 }
 
-fn request_failure(error: reqwest::Error, elapsed: Duration) -> anyhow::Error {
+fn request_failure(error: hyper_util::client::legacy::Error, elapsed: Duration) -> anyhow::Error {
     let connecting = error.is_connect();
     let mut stage = if connecting { "TCP/TLS setup" } else { "HTTPS before response headers" };
-    let connect_failures = [ConnectionRefused, NetworkUnreachable, HostUnreachable];
+    let connect_failures = [ErrorKind::ConnectionRefused, ErrorKind::HostUnreachable, ErrorKind::NetworkUnreachable];
     let mut next_cause = error.source();
     while let Some(cause) = next_cause {
         let io_error = cause.downcast_ref::<io::Error>();
-        let inner = io_error.and_then(io::Error::get_ref);
-        next_cause = inner.map(|error| error as &dyn Error).or_else(|| cause.source());
+        next_cause = io_error.and_then(io::Error::get_ref).map(|error| error as &dyn Error).or_else(|| cause.source());
         if cause.is::<rustls::Error>() {
             stage = "TLS handshake";
             break;
@@ -97,8 +134,7 @@ fn request_failure(error: reqwest::Error, elapsed: Duration) -> anyhow::Error {
             stage = "TCP connection";
         }
     }
-    let outcome = if error.is_timeout() { "timed out" } else { "failed" };
-    anyhow::anyhow!("{stage} {outcome} after {} ms", elapsed.as_millis())
+    anyhow!("{stage} failed after {} ms", elapsed.as_millis())
 }
 
 /// Même réponse, identifiant de la requête du client.
@@ -109,13 +145,14 @@ fn with_id(mut reply: Vec<u8>, query: &[u8]) -> Vec<u8> {
 
 impl Resolver {
     pub fn new(config: &Config) -> Result<Self> {
-        // ring : se compile partout (Windows et musl compris) sans outil externe. Déjà installé
-        // lors d'une relecture de la configuration : rien à faire.
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let upstreams = config
             .server
             .iter()
-            .map(|s| Ok(Upstream { name: s.name.clone(), url: s.full_url()?, client: client(s)? }))
+            .map(|s| {
+                let url = url::Url::parse(&s.full_url()?).with_context(|| format!("{}: invalid DoH URL", s.name))?;
+                let url = url.as_str().parse().with_context(|| format!("{}: invalid DoH URI", s.name))?;
+                Ok(Upstream { name: s.name.clone(), url, client: client(s)? })
+            })
             .collect::<Result<Vec<_>>>()?;
         let health = Mutex::new(vec![Health::default(); upstreams.len()]);
         let blocklist = Blocklist::read(config.blocklist_file.as_deref())?;
@@ -153,49 +190,46 @@ impl Resolver {
     /// (nom, disponible) pour chaque serveur, dans l'ordre.
     pub fn snapshot(&self) -> Vec<(String, bool)> {
         let now = logbook::now();
-        let health = self.health.lock().map(|h| h.clone()).unwrap_or_default();
+        let health = lock(&self.health).clone();
         self.upstreams.iter().zip(health).map(|(u, h)| (u.name.clone(), h.down_until <= now)).collect()
     }
 
-    fn exchange(&self, index: usize, query: &[u8], timeout: Duration) -> Result<Vec<u8>> {
+    async fn exchange(&self, index: usize, query: &[u8], limit: Duration) -> Result<Vec<u8>> {
         let upstream = &self.upstreams[index];
         // Identifiant 0 (RFC 8484, §4.1) : mieux mis en cache par les serveurs.
         let mut body = query.to_vec();
         body[..2].fill(0);
-        let started = Instant::now();
-        let response = upstream
-            .client
-            .post(&upstream.url)
-            .timeout(timeout)
+        let request = Request::post(upstream.url.clone())
             .header(CONTENT_TYPE, MEDIA_TYPE)
             .header(ACCEPT, MEDIA_TYPE)
-            .body(body)
-            .send()
-            .map_err(|error| request_failure(error, started.elapsed()))?;
-        ensure!(response.status().is_success(), "HTTP {}", response.status().as_u16());
-        let is_dns = response
-            .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.split(';').next().is_some_and(|mime| mime.trim().eq_ignore_ascii_case(MEDIA_TYPE)));
-        ensure!(is_dns, "unexpected DoH content type");
-        let mut reply = Vec::new();
-        response.take(MAX_DNS_MESSAGE + 1).read_to_end(&mut reply).map_err(|error| {
-            let elapsed = started.elapsed().as_millis();
-            let kind = error.kind();
-            anyhow::anyhow!("HTTPS response body failed after {elapsed} ms ({kind:?})")
-        })?;
-        ensure!(reply.len() as u64 <= MAX_DNS_MESSAGE && dns::valid_response(query, &reply, 0), "invalid DNS answer");
+            .body(Full::new(Bytes::from(body)))
+            .context("invalid request")?;
+        let started = Instant::now();
+        let reply = tokio::time::timeout(limit, async {
+            let response = upstream.client.request(request).await.map_err(|error| request_failure(error, started.elapsed()))?;
+            ensure!(response.status().is_success(), "HTTP {}", response.status().as_u16());
+            let content_type = response.headers().get(CONTENT_TYPE).and_then(|value| value.to_str().ok());
+            let is_dns =
+                content_type.and_then(|value| value.split(';').next()).is_some_and(|mime| mime.trim().eq_ignore_ascii_case(MEDIA_TYPE));
+            ensure!(is_dns, "unexpected DoH content type");
+            let body = Limited::new(response.into_body(), MAX_ANSWER)
+                .collect()
+                .await
+                .map_err(|_| anyhow!("HTTPS response body failed after {} ms", started.elapsed().as_millis()))?;
+            Ok(body.to_bytes().to_vec())
+        })
+        .await
+        .map_err(|_| anyhow!("HTTPS query timed out after {} ms", limit.as_millis()))??;
+        ensure!(dns::valid_response(query, &reply, 0), "invalid DNS answer");
         Ok(reply)
     }
 
     fn mark_healthy(&self, index: usize) {
-        if let Ok(mut health) = self.health.lock() {
-            if health[index].failures > 0 {
-                logbook::log(&format!("{} answers again", self.name(index)));
-            }
-            health[index] = Health::default();
+        let mut health = lock(&self.health);
+        if health[index].failures > 0 {
+            logbook::log(&format!("{} answers again", self.name(index)));
         }
+        health[index] = Health::default();
     }
 
     fn succeeded(&self, index: usize) {
@@ -204,28 +238,27 @@ impl Resolver {
     }
 
     fn failed(&self, index: usize, error: &anyhow::Error) {
-        if let Ok(mut health) = self.health.lock() {
-            let h = &mut health[index];
-            if h.failures == 0 {
-                logbook::log(&format!("{} unreachable: {error:#}", self.name(index)));
-            }
-            h.failures += 1;
-            let wait = DOWN_FIRST.saturating_mul(1 << (h.failures - 1).min(4)).min(DOWN_MAX);
-            h.down_until = logbook::now() + wait;
+        let mut health = lock(&self.health);
+        let h = &mut health[index];
+        if h.failures == 0 {
+            logbook::log(&format!("{} unreachable: {error:#}", self.name(index)));
         }
+        h.failures += 1;
+        let wait = DOWN_FIRST.saturating_mul(1 << (h.failures - 1).min(4)).min(DOWN_MAX);
+        h.down_until = logbook::now() + wait;
     }
 
-    /// Serveurs disponibles dans l'ordre ; s'ils sont tous de côté, tous dans l'ordre.
+    /// Serveurs disponibles dans l'ordre, puis les serveurs mis de côté.
     fn order(&self) -> Vec<usize> {
         let now = logbook::now();
-        let health = self.health.lock().map(|h| h.clone()).unwrap_or_default();
-        let (mut up, down): (Vec<_>, Vec<_>) = (0..self.upstreams.len()).partition(|&i| health.get(i).is_none_or(|h| h.down_until <= now));
+        let health = lock(&self.health);
+        let (mut up, down): (Vec<_>, Vec<_>) = (0..self.upstreams.len()).partition(|&i| health[i].down_until <= now);
         up.extend(down);
         up
     }
 
     fn cached(&self, key: &[u8], stale: bool) -> Option<Vec<u8>> {
-        let cache = self.cache.lock().ok()?;
+        let cache = lock(&self.cache);
         let entry = cache.get(key)?;
         let age = logbook::now().saturating_sub(entry.stored);
         let mut reply = entry.reply.clone();
@@ -242,7 +275,7 @@ impl Resolver {
 
     fn store(&self, key: Vec<u8>, reply: &[u8]) {
         let Some(ttl) = dns::cache_ttl(reply).filter(|&t| t > 0) else { return };
-        let Ok(mut cache) = self.cache.lock() else { return };
+        let mut cache = lock(&self.cache);
         if cache.len() >= CACHE_MAX {
             let now = logbook::now();
             cache.retain(|_, e| now.saturating_sub(e.stored) < u64::from(e.ttl) + STALE_FOR);
@@ -253,9 +286,14 @@ impl Resolver {
         cache.insert(key, Entry { reply: reply.to_vec(), stored: logbook::now(), ttl });
     }
 
+    /// Réponse encore valide du cache, avec l'identifiant de la requête.
+    pub fn from_cache(&self, query: &[u8]) -> Option<Vec<u8>> {
+        dns::cache_key(query).and_then(|key| self.cached(&key, false)).map(|reply| with_id(reply, query))
+    }
+
     /// Réponse chiffrée à une requête, ou `None` si aucun serveur ne répond et que le cache
     /// n'a rien, même périmé.
-    pub fn resolve(&self, query: &[u8]) -> Option<Vec<u8>> {
+    pub async fn resolve(&self, query: &[u8]) -> Option<Vec<u8>> {
         let deadline = Instant::now() + QUERY_TIMEOUT;
         let key = dns::cache_key(query);
         if let Some(reply) = key.as_deref().and_then(|k| self.cached(k, false)) {
@@ -270,7 +308,7 @@ impl Resolver {
             // Laisser du temps à un serveur de secours si le premier ne répond pas.
             let backup = upstreams.peek().is_some();
             let timeout = if backup { remaining.min(QUERY_TIMEOUT / 2) } else { remaining };
-            match self.exchange(index, query, timeout) {
+            match self.exchange(index, query, timeout).await {
                 Ok(reply) => {
                     self.succeeded(index);
                     if let Some(key) = key {
@@ -284,35 +322,45 @@ impl Resolver {
         key.as_deref().and_then(|k| self.cached(k, true)).map(|r| with_id(r, query))
     }
 
-    /// Contrôle de la garde : un nom jamais demandé, chaque serveur dans l'ordre, même mis de
-    /// côté. Indique si un serveur est joignable et lequel a donné la première réponse utile.
-    pub fn probe(&self, name: &str) -> (bool, Option<usize>) {
+    /// Un nom jamais demandé, posé à tous les serveurs en même temps (même mis de côté) : un
+    /// résultat par serveur, dans l'ordre, avec le temps de réponse. Depuis un fil hors du
+    /// runtime (garde, canal de commande).
+    fn ask_all(self: &Arc<Self>, name: &str) -> Vec<Result<(Duration, u8)>> {
         let query = dns::query(0, name, 1);
-        // Tous en parallèle : quelques secondes au plus, même quand aucun ne répond.
-        let results: Vec<Result<bool>> = std::thread::scope(|scope| {
-            let probes: Vec<_> = (0..self.upstreams.len())
+        rt::block_on(async {
+            let runs: Vec<_> = (0..self.upstreams.len())
                 .map(|index| {
-                    let query = &query;
-                    scope.spawn(move || {
-                        let reply = self.exchange(index, query, REQUEST_TIMEOUT)?;
-                        Ok(matches!(dns::rcode(&reply), Some(0 | dns::NXDOMAIN)))
+                    let (resolver, query) = (self.clone(), query.clone());
+                    rt::handle().spawn(async move {
+                        let started = Instant::now();
+                        let reply = resolver.exchange(index, &query, REQUEST_TIMEOUT).await?;
+                        let rcode = dns::rcode(&reply).context("missing DNS response code")?;
+                        Ok((started.elapsed(), rcode))
                     })
                 })
                 .collect();
-            probes.into_iter().map(|p| p.join().unwrap_or_else(|_| Err(anyhow::anyhow!("probe panicked")))).collect()
-        });
-        self.observe_probes(&results)
+            let mut results = Vec::with_capacity(runs.len());
+            for run in runs {
+                results.push(run.await.unwrap_or_else(|_| Err(anyhow!("probe panicked"))));
+            }
+            results
+        })
     }
 
-    fn observe_probes(&self, results: &[Result<bool>]) -> (bool, Option<usize>) {
+    /// Contrôle de la garde : joignabilité et premier serveur donnant une réponse utile.
+    pub fn probe(self: &Arc<Self>, name: &str) -> (bool, Option<usize>) {
+        self.observe_probes(&self.ask_all(name))
+    }
+
+    fn observe_probes(&self, results: &[Result<(Duration, u8)>]) -> (bool, Option<usize>) {
         let mut first = None;
         let mut reachable = false;
         for (index, result) in results.iter().enumerate() {
             match result {
-                Ok(answers) => {
+                Ok((_, rcode)) => {
                     self.mark_healthy(index);
                     reachable = true;
-                    if *answers && first.is_none() {
+                    if matches!(*rcode, 0 | dns::NXDOMAIN) && first.is_none() {
                         first = Some(index);
                     }
                 }
@@ -322,30 +370,20 @@ impl Resolver {
         (reachable, first)
     }
 
-    /// `abdns test` : chaque serveur interrogé en parallèle, avec son temps de réponse ;
-    /// l'état des serveurs n'est pas modifié.
-    pub fn test(&self, name: &str) -> Vec<(String, std::result::Result<Duration, String>)> {
-        let query = dns::query(0, name, 1);
-        std::thread::scope(|scope| {
-            let runs: Vec<_> = (0..self.upstreams.len())
-                .map(|index| {
-                    let query = &query;
-                    scope.spawn(move || {
-                        let started = std::time::Instant::now();
-                        let reply = self.exchange(index, query, REQUEST_TIMEOUT);
-                        let reply = reply.map_err(|e| format!("{e:#}"))?;
-                        match dns::rcode(&reply) {
-                            Some(0 | dns::NXDOMAIN) => Ok(started.elapsed()),
-                            rcode => Err(format!("rcode {rcode:?}")),
-                        }
-                    })
-                })
-                .collect();
-            runs.into_iter()
-                .enumerate()
-                .map(|(index, run)| (self.name(index).to_owned(), run.join().unwrap_or_else(|_| Err("panicked".to_owned()))))
-                .collect()
-        })
+    /// `abdns test` : chaque serveur avec son temps de réponse ; l'état des serveurs n'est pas
+    /// modifié.
+    pub fn test(self: &Arc<Self>, name: &str) -> Vec<(String, std::result::Result<Duration, String>)> {
+        self.ask_all(name)
+            .into_iter()
+            .enumerate()
+            .map(|(index, result)| {
+                let result = result.and_then(|(elapsed, rcode)| match rcode {
+                    0 | dns::NXDOMAIN => Ok(elapsed),
+                    rcode => Err(anyhow!("rcode {rcode}")),
+                });
+                (self.name(index).to_owned(), result.map_err(|e| format!("{e:#}")))
+            })
+            .collect()
     }
 }
 
@@ -367,6 +405,19 @@ mod tests {
         r.extend_from_slice(&ttl.to_be_bytes());
         r.extend_from_slice(&[0, 4, 93, 184, 216, 34]);
         r
+    }
+
+    #[test]
+    fn cache_survives_a_panic_while_locked() {
+        let r = resolver();
+        let key = dns::cache_key(&dns::query(1, "example.com", 1)).unwrap();
+        r.store(key.clone(), &answer(0, 300));
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = lock(&r.cache);
+            panic!("request thread panics");
+        }));
+        assert!(poisoned.is_err() && r.cache.is_poisoned());
+        assert!(r.cached(&key, false).is_some(), "the cache still answers");
     }
 
     #[test]
@@ -402,8 +453,8 @@ mod tests {
         let resolver = resolver();
         let unreachable = || Err(anyhow::anyhow!("offline"));
         assert_eq!(resolver.observe_probes(&[unreachable(), unreachable()]), (false, None));
-        assert_eq!(resolver.observe_probes(&[Ok(false), unreachable()]), (true, None));
-        assert_eq!(resolver.observe_probes(&[Ok(false), Ok(true)]), (true, Some(1)));
+        assert_eq!(resolver.observe_probes(&[Ok((Duration::ZERO, 2)), unreachable()]), (true, None));
+        assert_eq!(resolver.observe_probes(&[Ok((Duration::ZERO, 2)), Ok((Duration::ZERO, 0))]), (true, Some(1)));
         assert_eq!(resolver.active(), None);
     }
 

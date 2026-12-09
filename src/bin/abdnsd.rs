@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use abdns::config::{self, Config};
 use abdns::i18n::Text;
-use abdns::{control, doh, guard, logbook, platform, relay};
+use abdns::{control, doh, guard, logbook, platform, relay, rt};
 use anyhow::{Context, Result, ensure};
 
 const USAGE: &str = "Usage: abdnsd [--config FILE] [--no-system]
@@ -83,10 +83,7 @@ fn run(config_path: &Path, system: bool) -> Result<()> {
         }));
     }
     let stop = Arc::new(AtomicBool::new(false));
-    {
-        let stop = stop.clone();
-        ctrlc::set_handler(move || stop.store(true, Ordering::SeqCst)).context("cannot handle stop signals")?;
-    }
+    rt::on_stop(&stop).context("cannot handle stop signals")?;
     let signals = Arc::new(control::Signals::default());
     let started = doh::Resolver::new(&config).and_then(|resolver| {
         let shared = relay::Shared::new(resolver, config.clear_log.clone());

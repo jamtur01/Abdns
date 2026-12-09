@@ -87,8 +87,8 @@ fn default_network_services() -> Vec<String> {
 }
 
 impl Server {
-    pub(crate) fn endpoint(&self) -> Result<reqwest::Url> {
-        let url = reqwest::Url::parse(&self.url).with_context(|| format!("{}: invalid DoH URL", self.name))?;
+    pub(crate) fn endpoint(&self) -> Result<url::Url> {
+        let url = url::Url::parse(&self.url).with_context(|| format!("{}: invalid DoH URL", self.name))?;
         ensure!(
             url.scheme() == "https"
                 && url.host().is_some()
