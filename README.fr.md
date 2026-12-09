@@ -212,6 +212,12 @@ Non. Homebrew, l'archive d'une version et `make install` fonctionnent sans.
 - Sur macOS, le DNS du réseau vient du bail DHCP IPv4. Sur Linux, abdns consulte le bail DHCP lorsqu'il est disponible, puis les réglages systemd-resolved de l'interface.
 - Les navigateurs ou applications réglés sur leur propre DNS sécurisé, et le Relais privé iCloud, contournent le DNS du système. Régler le DNS sécurisé de Firefox et Chrome sur « système ».
 
+### Rétablissement du DNS en déplacement
+
+Abdns enregistre les réglages DNS avant de prendre la main et les réconcilie au
+redémarrage. Sous macOS, un changement d'association Wi-Fi détecté met fin au repli. Sous
+Linux, les domaines de recherche sont conservés.
+
 ## Développement
 
 ```sh

@@ -232,6 +232,12 @@ No. Homebrew, the release archive and `make install` work without it.
 | Local names kept local | yes | no | with rules | with rules |
 | Configuration reloaded live | yes | — | no | no |
 
+### DNS recovery after roaming
+
+Abdns saves the previous DNS settings before taking over. It reconciles them on restart,
+clears fallback after a detected Wi-Fi association change on macOS, and preserves Linux
+search domains during takeover.
+
 ## Development
 
 ```sh
