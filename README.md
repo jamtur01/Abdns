@@ -40,6 +40,12 @@ applications ──► abdns (127.0.0.1:53) ──DoH──► server 1 (your re
 | The configuration file changes | Checked roughly every 5 s. Invalid changes are reported and the previous configuration stays active |
 | abdns stops normally | The daemon restores the settings it changed and reports restoration errors. Saved settings survive a daemon restart |
 
+### Encrypted query timeout
+
+DoH attempts share a 1.75-second budget. When the budget expires, Abdns returns an
+eligible cached answer or SERVFAIL. Transport diagnostics report the failure phase and
+elapsed time without recording a query name or endpoint URL.
+
 ### Captive portals, step by step
 
 1. You join the Wi-Fi of a train or hotel. Before you sign in, the network blocks every server in your list.
