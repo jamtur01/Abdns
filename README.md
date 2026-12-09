@@ -169,6 +169,11 @@ url = "https://1.1.1.1/dns-query"
 
 Google and Cloudflare are only well-known examples. Privacy-respecting fallbacks with no logs and no filtering include [Mullvad DNS](https://mullvad.net/en/help/dns-over-https-and-dns-over-tls) (`https://dns.mullvad.net/dns-query`, `194.242.2.2`), [DNS.SB](https://dns.sb) (`https://doh.dns.sb/dns-query`, `185.222.222.222`) and [Digitale Gesellschaft](https://www.digitale-gesellschaft.ch/dns/) (`https://dns.digitale-gesellschaft.ch/dns-query`, `185.95.218.42`).
 
+### Plaintext log permissions
+
+On Unix, Abdns restricts its plaintext-query log and rotated copy to the service account.
+An administrator can read them with elevated privileges.
+
 ## Usage
 
 ```sh

@@ -160,6 +160,11 @@ url = "https://1.1.1.1/dns-query"
 
 Le tableau complet des clés est dans le [README anglais](README.md#configuration). Google et Cloudflare ne sont que des exemples connus ; parmi les secours sans journaux ni filtre : [Mullvad DNS](https://mullvad.net/fr/help/dns-over-https-and-dns-over-tls) (`https://dns.mullvad.net/dns-query`, `194.242.2.2`), [DNS.SB](https://dns.sb) (`https://doh.dns.sb/dns-query`, `185.222.222.222`) et [Digitale Gesellschaft](https://www.digitale-gesellschaft.ch/dns/) (`https://dns.digitale-gesellschaft.ch/dns-query`, `185.95.218.42`).
 
+### Droits du journal en clair
+
+Sous Unix, Abdns réserve le journal des requêtes en clair et sa copie archivée au compte
+du service. Un administrateur peut les consulter avec les privilèges nécessaires.
+
 ## Utilisation
 
 ```sh
