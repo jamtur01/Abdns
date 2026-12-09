@@ -59,8 +59,12 @@ pub fn admin_gid() -> Option<u32> {
     Some(80)
 }
 
+fn default_route(mut read: impl FnMut(&[&str]) -> Option<String>) -> Option<String> {
+    read(&["-n", "get", "default"]).or_else(|| read(&["-n", "get", "-inet6", "default"]))
+}
+
 pub fn network(_config: &Config) -> Option<Network> {
-    let route = output("/sbin/route", &["-n", "get", "default"])?;
+    let route = default_route(|args| output("/sbin/route", args))?;
     let interface = field(&route, "interface")?.to_owned();
     let gateway = field(&route, "gateway").unwrap_or("-").to_owned();
     // Un VPN (utun) n'a pas de bail DHCP : pas de DNS du réseau à proposer.
@@ -310,6 +314,9 @@ mod tests {
 
     #[test]
     fn default_route() {
+        let ipv6 =
+            super::default_route(|args| args.contains(&"-inet6").then(|| "gateway: fe80::1%en0\ninterface: en0".to_owned())).unwrap();
+        assert_eq!(field(&ipv6, "interface"), Some("en0"));
         let route =
             "   route to: default\ndestination: default\n    gateway: 172.20.10.1\n  interface: en0\n      flags: <UP,GATEWAY,DONE>\n";
         assert_eq!(field(route, "interface"), Some("en0"));
