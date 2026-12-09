@@ -26,6 +26,16 @@ struct StatusSnapshot: Decodable, Sendable {
         }
     }
 
+    static func executable(in bundle: Bundle, config: String?) -> URL? {
+        let nix = URL(fileURLWithPath: "/run/current-system/sw/bin/abdns")
+        if (config == nil || config == "/etc/abdns/config.toml"),
+           FileManager.default.isExecutableFile(atPath: nix.path)
+        {
+            return nix
+        }
+        return bundle.url(forAuxiliaryExecutable: "abdns")
+    }
+
     static func read(cli: URL, config: String?) -> StatusSnapshot? {
         let process = Process()
         let output = Pipe()

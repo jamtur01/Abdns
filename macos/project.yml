@@ -8,15 +8,9 @@ targets:
     platform: macOS
     sources:
       - path: AbdnsMenu
-        excludes: [Info.generated.plist]
-    info:
-      path: AbdnsMenu/Info.generated.plist
-      properties:
-        CFBundleDisplayName: Abdns
-        CFBundleShortVersionString: "0.2.0"
-        CFBundleVersion: "1"
-        LSUIElement: true
+        excludes: [Info.plist]
     settings:
+      INFOPLIST_FILE: AbdnsMenu/Info.plist
       PRODUCT_BUNDLE_IDENTIFIER: com.abnd.abdns.menu
       SWIFT_VERSION: "6.0"
       CODE_SIGNING_ALLOWED: "NO"

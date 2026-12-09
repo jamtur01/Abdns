@@ -264,6 +264,12 @@ Un arrêt brutal comme SIGKILL empêche la restauration du DNS. Le système peut
 **Faut-il Nix ?**
 Non. Homebrew, l'archive d'une version et `make install` fonctionnent sans.
 
+### Barre des menus macOS
+
+`make menu` construit le compagnon en lecture seule avec Xcode et XcodeGen. Il affiche le
+mode, la couverture et le résolveur qui répond. Utilisez `--config FICHIER` pour une
+configuration personnalisée.
+
 ## Limites
 
 - macOS et Linux pour l'instant ; Windows est prévu (`src/platform/`).
