@@ -236,6 +236,9 @@ No. Homebrew, the release archive and `make install` work without it.
 
 Only one Abdns daemon can manage system DNS at a time.
 
+On macOS and Linux, the running daemon pauses periodic DoH health checks while there is no
+default route. It checks again as soon as it detects a route.
+
 Abdns saves the previous DNS settings before taking over. It reconciles them on restart,
 clears fallback after a detected Wi-Fi association change on macOS, and preserves Linux
 search domains during takeover.

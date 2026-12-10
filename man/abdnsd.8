@@ -22,6 +22,9 @@ When all DoH endpoints are unreachable on two consecutive checks and network DNS
 transmissions and may open a detected HTTP captive portal. A DNS error from a reachable
 DoH server does not trigger this switch.
 .PP
+On macOS and Linux, periodic DoH health checks pause when there is no default route
+and resume as soon as the daemon detects a route.
+.PP
 The configuration is checked approximately every five seconds. An orderly shutdown
 restores the DNS settings the daemon changed. A sudden exit can leave system DNS pointing at
 the relay until it restarts or DNS is reset.

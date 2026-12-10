@@ -338,6 +338,11 @@ impl Guard {
         }
 
         let resolver = self.shared.resolver();
+        if cfg!(any(target_os = "macos", target_os = "linux")) && self.network.is_none() {
+            self.next_check = now + CHECK_EVERY;
+            self.write_state(force, None, &resolver);
+            return;
+        }
         let (reachable, answering) = resolver.probe(&probe_name());
         self.follow_servers(now, answering, &resolver);
         match force {
@@ -617,6 +622,44 @@ mod tests {
             assert!(guard.limiter.allow(0));
         }
         guard
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn health_checks_pause_offline_and_resume_on_a_new_route() {
+        let upstream = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        upstream.set_nonblocking(true).unwrap();
+        let endpoint = upstream.local_addr().unwrap();
+        let mut config = Config::parse(&format!("[[server]]\nname='test'\nurl='https://{endpoint}/dns-query'")).unwrap();
+        config.state_dir = std::env::temp_dir().join(probe_name());
+        std::fs::create_dir(&config.state_dir).unwrap();
+        let shared = Shared::new(Resolver::new(&config).unwrap(), config.clear_log.clone());
+        let config = Arc::new(config);
+        let mut guard = Guard::new(config.clone(), PathBuf::new(), false, shared, Arc::new(Signals::default()));
+
+        guard.check(10);
+        let offline_probe = upstream.accept();
+        let status: serde_json::Value = serde_json::from_slice(&std::fs::read(state_file(&config)).unwrap()).unwrap();
+        let network = Network {
+            interface: "wifi".into(),
+            gateway: "192.0.2.1".into(),
+            label: "Wi-Fi".into(),
+            dns: Vec::new(),
+            scope_id: 0,
+            domains: Vec::new(),
+        };
+        guard.set_network(Some(network), 11, false);
+        let due = guard.next_check;
+        guard.check(11);
+        let online_probe = upstream.accept();
+        std::fs::remove_file(state_file(&config)).unwrap();
+        std::fs::remove_dir(&config.state_dir).unwrap();
+
+        assert_eq!(offline_probe.unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        assert!(status["answering_server"].is_null());
+        assert_eq!(status["servers"][0]["up"], true);
+        assert_eq!(due, 11);
+        assert!(online_probe.is_ok());
     }
 
     #[test]
