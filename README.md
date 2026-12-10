@@ -60,15 +60,21 @@ next server after transport or protocol failure.
 3. It fetches Apple's HTTP test page. For recognized portal responses, it opens the HTTP(S) redirect target or the probe page in your browser.
 4. Once you are signed in, your encrypted servers become reachable again. Abdns checks roughly every 10 s in plaintext mode and reports when it switches back.
 
-If detection misses the portal or DoH works before sign-in, use `abdns mode local`
-to request a five-minute session and open the probe page. It requires an administrator
-and a network resolver. A network change ends the session. A verified roam between
+If the page fails to load or the window expires, run `sudo abdns mode local` to
+retry without reconnecting. This starts a new five-minute window and opens the
+detected sign-in page, or Apple's probe page when no sign-in URL is known. You
+can also use this command when automatic detection misses the portal or DoH
+works before sign-in. It requires a network resolver. A network change ends the
+session. A verified roam between
 access points on the same Wi-Fi and network keeps the original deadline. DoH connections
 are reopened after a network change or wake, and cached DNS answers stay available.
 Use `abdns mode auto` or
 `abdns mode encrypted` to end it yourself. If DoH becomes reachable after an outage,
 Abdns ends the session early. After a timeout, automatic login waits for a new
-network or DoH recovery before opening another session.
+network or DoH recovery before opening another session. The daemon log records
+the browser target's scheme and host, the launch result, and how the system's
+IPv4 lookup compares with the network DNS reply when the portal relay handles
+that hostname. The log omits URL paths and query strings.
 
 Set `local_fallback = false` to disable automatic portal sessions. A manual login
 remains available. Local names can still use network DNS in every mode.

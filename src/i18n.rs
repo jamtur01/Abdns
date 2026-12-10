@@ -79,6 +79,17 @@ impl Text {
         self.pick("Opening the network sign-in page.".into(), "Ouverture de la page de connexion du réseau.".into())
     }
 
+    pub fn portal_expired_title(&self) -> String {
+        self.pick("Portal login window expired".into(), "Délai de connexion au portail écoulé".into())
+    }
+
+    pub fn portal_expired_body(&self) -> String {
+        self.pick(
+            "If you still need to sign in, run sudo abdns mode local to retry.".into(),
+            "Si la connexion reste nécessaire, relancez sudo abdns mode local.".into(),
+        )
+    }
+
     pub fn still_clear_title(&self) -> String {
         self.pick("Still in clear".into(), "Toujours en clair".into())
     }

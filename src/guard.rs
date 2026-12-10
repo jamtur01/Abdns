@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeSet, VecDeque};
 use std::io::{Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -24,7 +24,7 @@ use crate::doh::Resolver;
 use crate::i18n::Text;
 use crate::platform::{self, Network, NetworkEvent};
 use crate::relay::{Lan, PortalDeadline, Shared, exchange};
-use crate::{dns, logbook, write};
+use crate::{dns, logbook, rt, write};
 
 const NETWORK_EVERY: u64 = 5;
 const WAKE_GAP: u64 = 30;
@@ -43,6 +43,7 @@ const NOTICES_PER_WINDOW: usize = 6;
 const FAILURES_BEFORE_LOCAL: u32 = 2;
 /// Noms cités dans une notification ; les suivants sont comptés.
 const NAMES_SHOWN: usize = 4;
+const PORTAL_EXPIRED: &str = "deadline reached";
 const PORTAL_PROBE: &str = "http://captive.apple.com/hotspot-detect.html";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -147,6 +148,34 @@ fn portal_destination(response: &str) -> Option<String> {
     }
 }
 
+fn log_portal_dns(shared: &Arc<Shared>, host: &str) {
+    let host = host.to_owned();
+    rt::block_on(async {
+        let Some((rcode, network)) = shared.portal_ipv4(&host).await else { return };
+        let lookup = tokio::task::spawn_blocking(move || {
+            (host.as_str(), 0).to_socket_addrs().map(|addresses| {
+                addresses
+                    .filter_map(|address| match address.ip() {
+                        IpAddr::V4(ip) => Some(ip),
+                        IpAddr::V6(_) => None,
+                    })
+                    .collect::<BTreeSet<Ipv4Addr>>()
+            })
+        });
+        let system = tokio::time::timeout(Duration::from_secs(2), lookup).await;
+        let outcome = match system {
+            Ok(Ok(Ok(addresses))) if network.is_empty() && addresses.is_empty() => "no IPv4 answers",
+            Ok(Ok(Ok(addresses))) if network.iter().any(|ip| addresses.contains(ip)) => "shared IPv4 answer",
+            Ok(Ok(Ok(_))) => "different IPv4 answers",
+            Ok(Ok(Err(_))) => "system lookup failed",
+            Ok(Err(_)) => "system lookup task failed",
+            Err(_) => "system lookup timed out",
+        };
+        let reply = rcode.map_or_else(|| "no reply".to_owned(), |rcode| format!("rcode={rcode}"));
+        logbook::log(&format!("portal DNS comparison: network {reply} IPv4 answers={} system={outcome}", network.len()));
+    });
+}
+
 /// Noms pas encore signalés, ordre d'arrivée gardé ; `reported` retient les signalés.
 fn new_names(names: &[String], reported: &mut BTreeSet<String>) -> Vec<String> {
     names.iter().filter(|n| reported.insert((*n).clone())).cloned().collect()
@@ -189,6 +218,7 @@ struct PortalSession {
     deadline: PortalDeadline,
     manual: bool,
     saw_doh_outage: bool,
+    destination: String,
 }
 
 pub struct Guard {
@@ -294,21 +324,21 @@ impl Guard {
     }
 
     fn start_portal(&mut self, now: u64, manual: bool, reachable: bool, destination: String) {
-        if let Some(session) = &mut self.portal_session {
-            if manual {
-                session.manual = true;
-                self.open_portal_browser(destination);
-            }
+        let renewing = self.portal_session.is_some();
+        if renewing && !manual {
             return;
         }
         let deadline = PortalDeadline::after(PORTAL_SESSION);
-        self.portal_session = Some(PortalSession { deadline, manual, saw_doh_outage: !reachable });
+        self.portal_session = Some(PortalSession { deadline, manual, saw_doh_outage: !reachable, destination: destination.clone() });
+        let event = if renewing { "renewed" } else { "started" };
         let source = if manual { "manual request" } else { "captive portal detected" };
-        logbook::log(&format!("portal session started: {source}"));
+        logbook::log(&format!("portal session {event}: {source}"));
         self.portal_used = true;
         let reason = if manual { self.text.forced_local() } else { self.text.no_encrypted() };
         self.go_local(now, &reason, deadline);
-        self.notify(now, Notice::Protection, &self.text.portal_title(), &self.text.portal_body());
+        if !renewing {
+            self.notify(now, Notice::Protection, &self.text.portal_title(), &self.text.portal_body());
+        }
         self.open_portal_browser(destination);
     }
 
@@ -316,9 +346,19 @@ impl Guard {
         if !self.system {
             return;
         }
-        if let Err(error) = thread::Builder::new().spawn(move || match platform::open(&destination) {
-            Ok(()) => logbook::log("portal browser launch requested successfully"),
-            Err(error) => logbook::log(&format!("portal browser launch failed: {error}")),
+        let shared = self.shared.clone();
+        if let Err(error) = thread::Builder::new().spawn(move || {
+            let url = url::Url::parse(&destination).ok();
+            if let Some(url) = &url {
+                logbook::log(&format!("portal browser target: scheme={} host={}", url.scheme(), url.host_str().unwrap_or("-")));
+            }
+            match platform::open(&destination) {
+                Ok(()) => logbook::log("portal browser launch requested successfully"),
+                Err(error) => logbook::log(&format!("portal browser launch failed: {error}")),
+            }
+            if let Some(host) = url.as_ref().and_then(url::Url::domain) {
+                log_portal_dns(&shared, host);
+            }
         }) {
             logbook::log(&format!("cannot start portal browser worker: {error}"));
         }
@@ -348,9 +388,13 @@ impl Guard {
         logbook::log(&format!("portal session ended: {reason}"));
         self.report_clear(now);
         self.local = false;
-        let minutes = now.saturating_sub(self.local_since).div_ceil(60);
-        let body = self.text.restored_body(minutes, self.clear_total);
-        self.notify(now, Notice::Protection, &self.text.restored_title(), &body);
+        if reason == PORTAL_EXPIRED {
+            self.notify(now, Notice::Protection, &self.text.portal_expired_title(), &self.text.portal_expired_body());
+        } else {
+            let minutes = now.saturating_sub(self.local_since).div_ceil(60);
+            let body = self.text.restored_body(minutes, self.clear_total);
+            self.notify(now, Notice::Protection, &self.text.restored_title(), &body);
+        }
     }
 
     /// Domaines partis en clair depuis le dernier relevé : tous au journal, les nouveaux en
@@ -438,7 +482,11 @@ impl Guard {
             return false;
         }
         if manual_requested {
-            self.start_portal(now, true, reachable, PORTAL_PROBE.to_owned());
+            let detected = if self.system { portal(network_dns) } else { None };
+            let destination = detected.unwrap_or_else(|| {
+                self.portal_session.as_ref().map_or_else(|| PORTAL_PROBE.to_owned(), |session| session.destination.clone())
+            });
+            self.start_portal(now, true, reachable, destination);
             return true;
         }
         let Some(session) = &mut self.portal_session else { return false };
@@ -651,7 +699,7 @@ impl Guard {
             self.go_encrypted(now, "mode changed by user");
             self.next_check = now;
         } else if self.portal_session.as_ref().is_some_and(|portal| portal.deadline.remaining().is_zero()) {
-            self.go_encrypted(now, "deadline reached");
+            self.go_encrypted(now, PORTAL_EXPIRED);
             self.next_check = now;
         }
         let woke = self.system && now.saturating_sub(self.last_tick) > WAKE_GAP;
@@ -788,7 +836,7 @@ mod tests {
         guard.failures = 2;
         let deadline = guard.portal_session.as_ref().unwrap().deadline.remaining();
         assert!(!guard.apply_network_snapshot(Some(network.clone()), Some(vec![1]), NetworkEvent::Wifi, 3));
-        guard.start_portal(3, true, true, PORTAL_PROBE.to_owned());
+        guard.start_portal(3, false, false, PORTAL_PROBE.to_owned());
         let remaining = guard.portal_session.as_ref().unwrap().deadline.remaining();
         assert!(!remaining.is_zero() && remaining <= deadline);
         assert!(guard.shared.lan.read().unwrap().local_until.is_some());
@@ -797,6 +845,30 @@ mod tests {
         assert!(!guard.local);
         assert!(guard.portal_session.is_none());
         assert_eq!(guard.failures, 0);
+    }
+
+    #[test]
+    fn manual_retry_renews_the_session_and_reuses_the_detected_destination() {
+        let mut guard = test_guard();
+        let dns = ["192.0.2.1:53".parse().unwrap()];
+        let destination = "http://login.example/sign-in";
+        guard.start_portal(1, false, false, destination.to_owned());
+        let original = PortalDeadline::after(Duration::from_secs(2));
+        guard.portal_session.as_mut().unwrap().deadline = original;
+        guard.set_local_mode(Some(original));
+
+        assert!(guard.update_portal(2, &dns, false, true));
+        let session = guard.portal_session.as_ref().unwrap();
+        assert!(session.manual);
+        assert_eq!(session.destination, destination);
+        assert!(session.deadline.remaining() > original.remaining());
+        assert!(guard.shared.lan.read().unwrap().local_until == Some(session.deadline));
+
+        guard.go_encrypted(3, PORTAL_EXPIRED);
+        assert!(guard.shared.lan.read().unwrap().local_until.is_none());
+        assert!(guard.portal_used);
+        assert!(guard.update_portal(4, &dns, false, true));
+        assert!(guard.shared.lan.read().unwrap().local_until.is_some());
     }
 
     #[test]

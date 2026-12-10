@@ -30,6 +30,7 @@ Query every server now and print its response time. Exits with status 1 if one f
 .TP
 .BR mode " " auto | encrypted | local
 Select a mode. \fBlocal\fR requests up to five minutes of network DNS for portal login.
+Run it again to retry sign-in and renew the five-minute window.
 A network change or an explicit mode change ends the session. \fBencrypted\fR disables
 automatic portal fallback. \fBauto\fR uses the daemon configuration. Administrators only.
 .TP

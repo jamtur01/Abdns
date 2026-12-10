@@ -174,6 +174,22 @@ impl Shared {
         self.answer(self.route(&name, &resolver), &resolver, query, tcp).await
     }
 
+    pub(crate) async fn portal_ipv4(self: &Arc<Self>, host: &str) -> Option<(Option<u8>, Vec<std::net::Ipv4Addr>)> {
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        if host.len() > 253 || host.split('.').any(|label| label.is_empty() || label.len() > 63) {
+            return None;
+        }
+        let query = dns::query(0x7075, &host, 1);
+        if dns::question(&query).as_deref() != Some(host.as_str()) {
+            return None;
+        }
+        let resolver = self.resolver();
+        let route = self.route(&host, &resolver);
+        let Route::Network(_, Some(_)) = &route else { return None };
+        let response = self.answer(route, &resolver, &query, false).await;
+        Some(response.as_deref().map_or_else(|| (None, Vec::new()), |reply| (dns::rcode(reply), dns::ipv4_answers(reply))))
+    }
+
     async fn answer(self: &Arc<Self>, route: Route, resolver: &Resolver, query: &[u8], tcp: bool) -> Option<Vec<u8>> {
         match route {
             Route::Blocked => dns::blocked(query),
@@ -587,6 +603,8 @@ mod tests {
         assert_eq!(ask(2, "nas.home"), Some(0));
         assert_eq!(ask(3, "printer.local"), Some(0));
         assert_eq!(ask(5, "child.blocked.example"), Some(dns::NXDOMAIN));
+        assert!(rt::block_on(shared.portal_ipv4("child.blocked.example.")).is_none());
+        assert!(rt::block_on(shared.portal_ipv4("nas.home")).is_none());
         {
             let mut clear = shared.clear.lock().unwrap();
             assert_eq!(clear.names, vec!["example.com".to_owned()]);
