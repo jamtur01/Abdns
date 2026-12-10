@@ -2,8 +2,11 @@
 
 import json
 import unittest
+import sqlite3
+import tempfile
+from pathlib import Path
 
-from tools.portal_trace import daemon_event, describe, launch_event
+from tools.portal_trace import chrome, daemon_event, describe, launch_event
 
 
 class PortalTraceTest(unittest.TestCase):
@@ -27,6 +30,22 @@ class PortalTraceTest(unittest.TestCase):
             describe(response)["targets"], [("http-location", "http://captive.apple.com")]
         )
         self.assertEqual(describe(response[:-2])["framing"], "incomplete")
+
+    def test_chrome_reads_only_matching_visits(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            profile = base / "Default"
+            profile.mkdir()
+            with sqlite3.connect(profile / "History") as db:
+                db.executescript("""
+                    CREATE TABLE urls(id INTEGER, url TEXT);
+                    CREATE TABLE visits(url INTEGER, visit_time INTEGER);
+                    INSERT INTO urls VALUES (1, 'https://portal.example/private'),
+                                            (2, 'http://unrelated.example/');
+                    INSERT INTO visits VALUES (1, 11644473601000000), (2, 11644473602000000);
+                """)
+            result = chrome(0, {"portal.example"}, base)
+            self.assertEqual(result, {"visits": [(1.0, "https://portal.example")], "errors": []})
 
     def test_logs_exclude_url_paths_and_unrelated_activity(self):
         prefix = "2026-12-10 21:43:21 UTC "

@@ -204,8 +204,7 @@ def grinch():
     }
 
 
-def chrome(start, hosts):
-    base = Path.home() / "Library/Application Support/Google/Chrome"
+def chrome(start, hosts, base):
     visits = set()
     errors = set()
     # Chrome can exclusively lock History. Immutable reads see checkpointed visits only.
@@ -217,8 +216,8 @@ def chrome(start, hosts):
                     db.create_function("trace_host", 1, lambda value: urlsplit(value).hostname)
                     marks = ",".join("?" for _ in hosts)
                     rows = db.execute(
-                        "SELECT visit_time,url FROM visits JOIN urls ON urls.id=visits.url "
-                        f"WHERE visit_time>=? AND trace_host(url) IN ({marks})",
+                        "SELECT visits.visit_time,urls.url FROM visits JOIN urls ON urls.id=visits.url "
+                        f"WHERE visit_time>=? AND trace_host(urls.url) IN ({marks})",
                         (int((start + 11644473600) * 1e6), *hosts),
                     )
                     for stamp, raw in rows:
@@ -358,6 +357,7 @@ def launch_event(line):
 
 def record(args, directory):
     started = time.time()
+    profiles = Path.home() / "Library/Application Support/Google/Chrome"
     hosts = {HOST, *args.portal_host}
     offsets = {
         p: p.stat().st_size for p in (Path.home() / "Library/Logs/Grinch").glob("Grinch_*.log")
@@ -414,7 +414,7 @@ def record(args, directory):
             emit("sample", {**net, **row})
             for route in browser_routes(started, offsets, hosts):
                 emit("browser_route", route)
-            history = chrome(started, hosts)
+            history = chrome(started, hosts, profiles)
             current = set(history["visits"])
             for stamp, target in sorted(current - visits):
                 emit(
