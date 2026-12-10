@@ -89,7 +89,13 @@ manuelle reste possible. Le DNS du réseau reste utilisé pour les noms locaux.
 Les notifications courantes sont limitées à six par tranche de dix minutes. La détection
 du portail, le passage en clair et la fin du mode en clair sont signalés séparément.
 Le journal du service indique les motifs de début et de fin de session, le résultat du
-lancement du navigateur et les saturations du relais.
+lancement du navigateur et les saturations du relais. Pour chaque sonde, il indique
+le déclencheur, le résultat DNS, le pair HTTP, la durée et la décision ou l’étape
+en échec. Sur macOS, exécuter `sudo -v`, puis
+`python3 tools/portal_trace.py --interface en0 --seconds 600` (Python 3.10+)
+depuis le dépôt pour corréler ces événements avec DNS, HTTP(S), les décisions
+de Grinch et les visites Chrome. Le répertoire privé affiché contient les
+origines des cibles, sans chemin ni contenu des pages.
 
 ## Installation (macOS et Linux)
 

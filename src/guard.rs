@@ -89,18 +89,30 @@ pub fn probe_name() -> String {
 }
 
 /// Sans réponse HTTP exploitable, on ne conclut rien.
-fn portal(dns: &[SocketAddr]) -> Option<String> {
+fn portal(dns: &[SocketAddr], source: &str) -> Option<String> {
+    let started = Instant::now();
     let query = dns::query(0x7074, "captive.apple.com", 1);
     let ip = dns.iter().copied().find_map(|s| {
-        let reply = exchange(s, &query, false, Duration::from_secs(2)).ok()?;
-        dns::ipv4_answers(&reply).first().copied()
+        let reply = match exchange(s, &query, false, Duration::from_secs(2)) {
+            Ok(reply) => reply,
+            Err(_) => {
+                logbook::log(&format!("portal probe DNS: source={source} server={s} result=exchange_failed"));
+                return None;
+            }
+        };
+        let answers = dns::ipv4_answers(&reply);
+        logbook::log(&format!("portal probe DNS: source={source} server={s} rcode={:?} ipv4={}", dns::rcode(&reply), answers.len()));
+        answers.first().copied()
     })?;
-    let fetch = || -> std::io::Result<String> {
+    let mut stage = "connect";
+    let mut fetch = || -> std::io::Result<Vec<u8>> {
         let mut stream = TcpStream::connect_timeout(&SocketAddr::new(IpAddr::V4(ip), 80), Duration::from_secs(3))?;
+        stage = "write";
         let timeout = Some(Duration::from_secs(4));
         stream.set_read_timeout(timeout)?;
         stream.set_write_timeout(timeout)?;
         stream.write_all(b"GET /hotspot-detect.html HTTP/1.0\r\nHost: captive.apple.com\r\nUser-Agent: CaptiveNetworkSupport\r\n\r\n")?;
+        stage = "read";
         let mut response = Vec::new();
         let mut buffer = [0; 2048];
         let deadline = Instant::now() + Duration::from_secs(4);
@@ -117,21 +129,51 @@ fn portal(dns: &[SocketAddr]) -> Option<String> {
             }
             response.extend_from_slice(&buffer[..read]);
         }
-        Ok(String::from_utf8_lossy(&response).into_owned())
+        Ok(response)
     };
-    portal_destination(&fetch().ok()?)
+    match fetch() {
+        Ok(bytes) => {
+            logbook::log(&format!(
+                "portal probe HTTP: source={source} peer={ip} bytes={} elapsed_ms={}",
+                bytes.len(),
+                started.elapsed().as_millis()
+            ));
+            portal_destination(&String::from_utf8_lossy(&bytes))
+        }
+        Err(error) => {
+            logbook::log(&format!(
+                "portal probe failed: source={source} peer={ip} stage={stage} error={:?} elapsed_ms={}",
+                error.kind(),
+                started.elapsed().as_millis()
+            ));
+            None
+        }
+    }
 }
 
 fn portal_destination(response: &str) -> Option<String> {
-    let mut lines = response.split_inclusive('\n');
     let mut end = 0;
-    let (headers, body) = loop {
-        let line = lines.next()?;
+    for line in response.split_inclusive('\n') {
         if matches!(line, "\n" | "\r\n") {
-            break (&response[..end], &response[end + line.len()..]);
+            let headers = &response[..end];
+            let body = &response[end + line.len()..];
+            let decision = portal_http_decision(headers, body);
+            let (reason, destination) = decision.unwrap_or(("invalid_response", None));
+            let delimiter = if line == "\n" { "lf" } else { "crlf" };
+            let status = headers.split_whitespace().nth(1).and_then(|code| code.parse::<u16>().ok());
+            logbook::log(&format!(
+                "portal probe decision: result={reason} status={status:?} blank_line={delimiter} body_bytes={}",
+                body.len()
+            ));
+            return destination;
         }
         end += line.len();
-    };
+    }
+    logbook::log("portal probe decision: result=incomplete_headers");
+    None
+}
+
+fn portal_http_decision(headers: &str, body: &str) -> Option<(&'static str, Option<String>)> {
     let mut lines = headers.lines();
     let mut status = lines.next()?.split_whitespace();
     if !status.next()?.starts_with("HTTP/1.") {
@@ -141,18 +183,22 @@ fn portal_destination(response: &str) -> Option<String> {
         200 if body.trim().eq_ignore_ascii_case("Success")
             || body.trim().eq_ignore_ascii_case("<HTML><HEAD><TITLE>Success</TITLE></HEAD><BODY>Success</BODY></HTML>") =>
         {
-            None
+            Some(("internet_reachable", None))
         }
-        200 | 511 => Some(PORTAL_PROBE.to_owned()),
+        200 | 511 => Some(("open_probe_page", Some(PORTAL_PROBE.to_owned()))),
         301 | 302 | 303 | 307 | 308 => {
             let location = lines.find_map(|line| {
                 let (key, value) = line.split_once(':')?;
                 key.eq_ignore_ascii_case("location").then_some(value.trim())
             })?;
             let url = url::Url::parse(PORTAL_PROBE).ok()?.join(location).ok()?;
-            (matches!(url.scheme(), "http" | "https") && url.username().is_empty() && url.password().is_none()).then(|| url.to_string())
+            Some(if matches!(url.scheme(), "http" | "https") && url.username().is_empty() && url.password().is_none() {
+                ("open_http_redirect", Some(url.to_string()))
+            } else {
+                ("rejected_redirect", None)
+            })
         }
-        _ => None,
+        _ => Some(("unsupported_status", None)),
     }
 }
 
@@ -490,7 +536,7 @@ impl Guard {
             return false;
         }
         if manual_requested {
-            let detected = if self.system { portal(network_dns) } else { None };
+            let detected = if self.system { portal(network_dns, "manual") } else { None };
             let destination = detected.unwrap_or_else(|| {
                 self.portal_session.as_ref().map_or_else(|| PORTAL_PROBE.to_owned(), |session| session.destination.clone())
             });
@@ -520,7 +566,7 @@ impl Guard {
             }
             return;
         }
-        if let Some(destination) = portal(network_dns) {
+        if let Some(destination) = portal(network_dns, "automatic") {
             self.start_portal(now, false, false, destination);
         }
     }

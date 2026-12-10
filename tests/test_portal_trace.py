@@ -1,0 +1,36 @@
+"""Privacy and diagnostics coverage for portal captures."""
+
+import json
+import unittest
+
+from tools.portal_trace import daemon_event, describe, launch_event
+
+
+class PortalTraceTest(unittest.TestCase):
+    def test_landing_page_records_target_origins(self):
+        response = (
+            b"HTTP/1.0 200 OK\nSet-Cookie: session=private\n\n"
+            b"<script>window.location.replace('http://192.168.1.2/private?t=private')</script>"
+            b"<meta http-equiv=refresh content='0; URL=https://portal.example/private'>"
+            b"<form action='https://user:private@portal.example/'></form>"
+        )
+        event = describe(response)
+        self.assertEqual(event["separator"], "\n\n")
+        self.assertIn(("script-location", "http://192.168.1.2"), event["targets"])
+        self.assertIn(("meta-refresh", "https://portal.example"), event["targets"])
+        self.assertNotIn("private", json.dumps(event))
+        self.assertNotIn("form", dict(event["targets"]))
+
+    def test_redirect_and_incomplete_response(self):
+        response = b"HTTP/1.1 302 Found\r\nLocation: /private?code=private\r\n\r\n"
+        self.assertEqual(
+            describe(response)["targets"], [("http-location", "http://captive.apple.com")]
+        )
+        self.assertEqual(describe(response[:-2])["framing"], "incomplete")
+
+    def test_logs_exclude_url_paths_and_unrelated_activity(self):
+        prefix = "2026-12-10 21:43:21 UTC "
+        line = prefix + "portal browser launch failed: https://example.com/private"
+        self.assertEqual(daemon_event(line), prefix + "portal browser launch failed")
+        self.assertIsNone(daemon_event(prefix + "example.com resolved"))
+        self.assertIsNone(launch_event('{"eventMessage":"another app"}'))

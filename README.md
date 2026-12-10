@@ -75,7 +75,19 @@ Abdns ends the session early. After a timeout, automatic login waits for a new
 network or DoH recovery before opening another session. The daemon log records
 the browser target's scheme and host, the launch result, and how the system's
 IPv4 lookup compares with the network DNS reply when the portal relay handles
-that hostname. The log omits URL paths and query strings.
+that hostname. Each probe logs its trigger, DNS result, HTTP peer, elapsed time,
+and the decision or failure stage. The log omits URL paths and query strings.
+
+For a macOS field test, run `sudo -v` in your login terminal, then
+`python3 tools/portal_trace.py --interface en0 --seconds 600` from the checkout
+(Python 3.10+). Join the network after the first sample. The recorder prints its
+private output directory and continues offline. It compares the relay, DHCP and
+system lookups, HTTP and HTTPS, and the daemon's raw HTTP request. It records
+HTTP redirects and common HTML/JavaScript sign-in targets as origins. It also
+collects daemon and macOS launch events, matching Grinch routing decisions,
+and matching Chrome history visits. Use `--portal-host HOST` for a known login
+host. Chrome history can lag or omit failed loads. Touch `stop` in the output
+directory to finish early. The trace omits page contents and URL paths.
 
 Set `local_fallback = false` to disable automatic portal sessions. A manual login
 remains available. Local names can still use network DNS in every mode.
