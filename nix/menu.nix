@@ -47,7 +47,7 @@ stdenv.mkDerivation {
   '';
 
   meta = {
-    description = "macOS menu bar status for the Abdns DNS relay";
+    description = "macOS menu bar controls and status for the Abdns DNS relay";
     license = lib.licenses.agpl3Only;
     platforms = lib.platforms.darwin;
   };

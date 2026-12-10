@@ -4,7 +4,7 @@
 
 ## Platform
 
-Native macOS menu bar app. The existing Rust CLI remains the source of status information.
+Native macOS menu bar app. The Rust CLI provides status and control.
 
 ## Users
 
@@ -12,4 +12,4 @@ Laptop users on changing networks who need to know whether DNS is encrypted, tem
 
 ## Scope
 
-Read-only visibility. Show routing mode, current interface coverage, and the answering resolver. Keep the CLI available for administration. A status icon and a short native menu suit a quick check before or after captive-portal sign-in.
+Show routing mode, current interface coverage, and the answering resolver. Let administrators open or retry a portal, choose a DNS mode, and reload configuration through the existing CLI. A status icon and a short native menu suit a quick check before or after captive-portal sign-in.

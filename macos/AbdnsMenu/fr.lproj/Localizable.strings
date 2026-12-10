@@ -12,3 +12,15 @@
 "Resolver: %@" = "Résolveur : %@";
 "Portal time remaining: %lld min" = "Temps restant pour le portail : %lld min";
 "Local blocklist: %lld rules" = "Liste de blocage locale : %lld règles";
+"Open Portal Sign-In" = "Ouvrir la connexion au portail";
+"Retry Portal Sign-In" = "Réessayer la connexion au portail";
+"DNS Mode" = "Mode DNS";
+"Automatic" = "Automatique";
+"Encrypted Only" = "Chiffré uniquement";
+"Reload Configuration" = "Recharger la configuration";
+"Portal sign-in requested" = "Connexion au portail demandée";
+"DNS mode change requested" = "Changement du mode DNS demandé";
+"Configuration reload requested" = "Rechargement de la configuration demandé";
+"Sending request…" = "Envoi de la demande…";
+"Abdns could not apply the request" = "Abdns n’a pas pu appliquer la demande";
+"Abdns exited with status %d." = "Abdns s’est arrêté avec le code %d.";

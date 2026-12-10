@@ -8,6 +8,7 @@ struct StatusSnapshot: Decodable, Sendable {
 
     let service: String
     let mode: String
+    let forced: String?
     let systemDns: String
     let answeringServer: String?
     let network: Network?
@@ -36,22 +37,61 @@ struct StatusSnapshot: Decodable, Sendable {
     }
 
     static func read(cli: URL, config: String?) -> StatusSnapshot? {
+        guard let (status, data) = try? run(cli: cli, config: config, arguments: ["--json", "status"]),
+              status == 0 else { return nil }
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return try? decoder.decode(Self.self, from: data)
+    }
+
+    static func request(_ action: MenuAction, cli: URL, config: String?) -> String? {
+        do {
+            let (status, data) = try run(cli: cli, config: config, arguments: action.arguments, includeErrors: true)
+            guard status != 0 else { return nil }
+            let error = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return error.isEmpty ? String(localized: "Abdns exited with status \(status).") : error
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    private static func run(
+        cli: URL,
+        config: String?,
+        arguments: [String],
+        includeErrors: Bool = false
+    ) throws -> (Int32, Data) {
         let process = Process()
         let output = Pipe()
         process.executableURL = cli
-        process.arguments = (config.map { ["--config", $0] } ?? []) + ["--json", "status"]
+        process.arguments = (config.map { ["--config", $0] } ?? []) + arguments
+        process.standardInput = FileHandle.nullDevice
         process.standardOutput = output
-        process.standardError = FileHandle.nullDevice
-        do {
-            try process.run()
-            let data = output.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            guard process.terminationStatus == 0 else { return nil }
-            let decoder = JSONDecoder()
-            decoder.keyDecodingStrategy = .convertFromSnakeCase
-            return try decoder.decode(Self.self, from: data)
-        } catch {
-            return nil
+        process.standardError = includeErrors ? output : FileHandle.nullDevice
+        try process.run()
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        return (process.terminationStatus, data)
+    }
+}
+
+enum MenuAction: Int, Sendable {
+    case portalLogin, automatic, encrypted, reload
+
+    var arguments: [String] {
+        switch self {
+        case .portalLogin: ["mode", "local"]
+        case .automatic: ["mode", "auto"]
+        case .encrypted: ["mode", "encrypted"]
+        case .reload: ["reload"]
+        }
+    }
+
+    var confirmation: String {
+        switch self {
+        case .portalLogin: String(localized: "Portal sign-in requested")
+        case .automatic, .encrypted: String(localized: "DNS mode change requested")
+        case .reload: String(localized: "Configuration reload requested")
         }
     }
 }

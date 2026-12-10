@@ -272,6 +272,12 @@ interface, current resolver, and DNS coverage. It uses the active system CLI for
 the default nix-darwin configuration and the bundled CLI for other paths.
 Pass `--config FILE` when starting the app manually for a custom configuration.
 
+Mac administrators can open or retry captive-portal sign-in, switch between
+**Automatic** and **Encrypted Only** under **DNS Mode**, and request a configuration
+reload. **Retry Portal Sign-In** opens the sign-in page and renews the five-minute
+window. These controls use the same protected daemon socket as the CLI and
+require the daemon to be running. Read-only status remains available to other users.
+
 ## FAQ
 
 **How do I use my own DNS-over-HTTPS server on macOS with a fallback?**
