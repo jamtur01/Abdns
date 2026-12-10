@@ -356,6 +356,8 @@ def launch_event(line):
 
 
 def record(args, directory):
+    # Grinch logs its dry run as a route. Finish it before recording real launches.
+    route_test = grinch()
     started = time.time()
     profiles = Path.home() / "Library/Application Support/Google/Chrome"
     hosts = {HOST, *args.portal_host}
@@ -371,7 +373,7 @@ def record(args, directory):
         def emit(event, data):
             print(json.dumps({"utc": now(), "event": event, **data}), file=out)
 
-        emit("start", {"grinch": grinch(), "chrome_history": "checkpointed visits may lag"})
+        emit("start", {"grinch": route_test, "chrome_history": "checkpointed visits may lag"})
         log = "/var/log/abdns/abdns.log"
         tail = ["/usr/bin/tail", "-n", "0", "-F", log]
         if not os.access(log, os.R_OK):
