@@ -3,7 +3,7 @@
 import argparse
 from contextlib import ExitStack
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from html import unescape
 from html.parser import HTMLParser
 import ipaddress
@@ -33,7 +33,7 @@ APPLE = {b"success", b"<html><head><title>success</title></head><body>success</b
 
 
 def now():
-    return datetime.now(UTC).isoformat(timespec="milliseconds")
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
 
 def run(*cmd, timeout=5):
@@ -295,7 +295,7 @@ def browser_routes(started, offsets, hosts):
                     raw = event.get("url", "")
                     if urlsplit(raw).hostname in hosts:
                         yield {
-                            "route_utc": datetime.fromtimestamp(event["ts"], UTC).isoformat(),
+                            "route_utc": datetime.fromtimestamp(event["ts"], timezone.utc).isoformat(),
                             "requested": origin(raw),
                             "final": origin(event.get("final") or raw),
                             "browser": event.get("browser"),
@@ -419,7 +419,7 @@ def record(args, directory):
             for stamp, target in sorted(current - visits):
                 emit(
                     "chrome_visit",
-                    {"visit_utc": datetime.fromtimestamp(stamp, UTC).isoformat(), "origin": target},
+                    {"visit_utc": datetime.fromtimestamp(stamp, timezone.utc).isoformat(), "origin": target},
                 )
             visits |= current
             if history["errors"]:
