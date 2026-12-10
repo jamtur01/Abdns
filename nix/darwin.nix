@@ -67,6 +67,7 @@ in {
       RunAtLoad = true;
       KeepAlive = true;
       ThrottleInterval = 30;
+      SoftResourceLimits.NumberOfFiles = 1024;
       StandardOutPath = logFile;
       StandardErrorPath = logFile;
     };
