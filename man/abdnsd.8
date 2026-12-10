@@ -23,6 +23,10 @@ After two checks find all DoH endpoints unreachable, a detected HTTP portal can 
 a network DNS session for up to five minutes if \fBlocal_fallback\fR is enabled.
 A DNS error from a reachable DoH server does not trigger this switch.
 A manual session is also available through \fBabdns mode local\fR.
+A network change ends the session. A verified roam between access points on the same
+network preserves the original deadline. Network DNS routes are checked before each send.
+On network changes and wake, DoH connections reopen while DNS answers remain cached.
+The service log records portal session reasons, browser launch outcomes, and relay saturation.
 The local blocklist applies before cache lookup and forwarding in every mode.
 .PP
 The configuration is checked approximately every five seconds. An orderly shutdown

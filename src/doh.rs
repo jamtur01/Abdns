@@ -72,7 +72,8 @@ impl tower_service::Service<Name> for Fixed {
 struct Upstream {
     name: String,
     url: Uri,
-    client: Https,
+    ip: Option<IpAddr>,
+    client: Mutex<Https>,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -97,8 +98,8 @@ pub struct Resolver {
     last: AtomicUsize,
 }
 
-fn client(server: &config::Server) -> Result<Https> {
-    let mut http = HttpConnector::new_with_resolver(Fixed(server.ip));
+fn client(name: &str, ip: Option<IpAddr>) -> Result<Https> {
+    let mut http = HttpConnector::new_with_resolver(Fixed(ip));
     http.enforce_http(false);
     http.set_connect_timeout(Some(CONNECT_TIMEOUT));
     http.set_keepalive(Some(Duration::from_secs(30)));
@@ -107,7 +108,7 @@ fn client(server: &config::Server) -> Result<Https> {
     // vérifiés par le système (trousseau, magasin de Windows, certificats de la distribution).
     let https = hyper_rustls::HttpsConnectorBuilder::new()
         .with_provider_and_platform_verifier(rustls::crypto::ring::default_provider())
-        .with_context(|| format!("{}: cannot build the TLS client", server.name))?
+        .with_context(|| format!("{name}: cannot build the TLS client"))?
         .https_only()
         .enable_all_versions()
         .wrap_connector(http);
@@ -151,7 +152,7 @@ impl Resolver {
             .map(|s| {
                 let url = url::Url::parse(&s.full_url()?).with_context(|| format!("{}: invalid DoH URL", s.name))?;
                 let url = url.as_str().parse().with_context(|| format!("{}: invalid DoH URI", s.name))?;
-                Ok(Upstream { name: s.name.clone(), url, client: client(s)? })
+                Ok(Upstream { name: s.name.clone(), url, ip: s.ip, client: Mutex::new(client(&s.name, s.ip)?) })
             })
             .collect::<Result<Vec<_>>>()?;
         let health = Mutex::new(vec![Health::default(); upstreams.len()]);
@@ -176,6 +177,17 @@ impl Resolver {
 
     pub(crate) fn blocked_suffixes(&self) -> usize {
         self.blocklist.len()
+    }
+
+    /// Open fresh connections after roaming while retaining cached DNS answers.
+    pub(crate) fn reconnect(&self) -> Result<()> {
+        let clients = self.upstreams.iter().map(|server| client(&server.name, server.ip)).collect::<Result<Vec<_>>>()?;
+        for (server, client) in self.upstreams.iter().zip(clients) {
+            *lock(&server.client) = client;
+        }
+        lock(&self.health).fill(Health::default());
+        self.last.store(NONE, Ordering::Relaxed);
+        Ok(())
     }
 
     pub fn name(&self, index: usize) -> &str {
@@ -204,9 +216,10 @@ impl Resolver {
             .header(ACCEPT, MEDIA_TYPE)
             .body(Full::new(Bytes::from(body)))
             .context("invalid request")?;
+        let client = lock(&upstream.client).clone();
         let started = Instant::now();
         let reply = tokio::time::timeout(limit, async {
-            let response = upstream.client.request(request).await.map_err(|error| request_failure(error, started.elapsed()))?;
+            let response = client.request(request).await.map_err(|error| request_failure(error, started.elapsed()))?;
             ensure!(response.status().is_success(), "HTTP {}", response.status().as_u16());
             let content_type = response.headers().get(CONTENT_TYPE).and_then(|value| value.to_str().ok());
             let is_dns =
@@ -425,6 +438,11 @@ mod tests {
         let r = resolver();
         let key = dns::cache_key(&dns::query(1, "example.com", 1)).unwrap();
         r.store(key.clone(), &answer(0, 300));
+        r.succeeded(1);
+        r.failed(0, &anyhow!("test outage"));
+        r.reconnect().unwrap();
+        assert_eq!(r.order(), vec![0, 1]);
+        assert_eq!(r.active(), None);
         let hit = with_id(r.cached(&key, false).unwrap(), &dns::query(0xabcd, "example.com", 1));
         assert_eq!(dns::id(&hit), Some(0xabcd));
         assert_eq!(dns::cache_ttl(&hit), Some(300));

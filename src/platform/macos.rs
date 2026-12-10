@@ -255,22 +255,24 @@ fn console_user() -> Option<(String, String)> {
 }
 
 /// Lance un programme dans la session de l'utilisateur (le service tourne en root).
-fn as_console_user(program: &str, args: &[&str]) {
-    let Some((uid, name)) = console_user() else { return };
+fn as_console_user(program: &str, args: &[&str]) -> Result<()> {
+    let (uid, name) = console_user().context("no graphical user session")?;
     let mut command = Command::new("/bin/launchctl");
     command.args(["asuser", &uid, "/usr/bin/sudo", "-u", &name, program]).args(args);
-    if let Err(error) = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status() {
-        logbook::log(&format!("{program}: {error}"));
-    }
+    let status = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status()?;
+    ensure!(status.success(), "{program}: {status}");
+    Ok(())
 }
 
 /// Titre et texte passés en arguments à osascript : aucun échappement à faire.
 pub fn notify(title: &str, body: &str) {
     logbook::log(&format!("notification: {title}"));
-    as_console_user(
+    if let Err(error) = as_console_user(
         "/usr/bin/osascript",
         &["-e", "on run argv", "-e", "display notification (item 2 of argv) with title (item 1 of argv)", "-e", "end run", title, body],
-    );
+    ) {
+        logbook::log(&format!("notification delivery failed: {error}"));
+    }
 }
 
 /// `abdns logs` : le journal écrit par launchd (installation manuelle, Homebrew ou Nix).
@@ -284,8 +286,8 @@ pub fn logs(follow: bool, lines: u32) -> Command {
     command
 }
 
-pub fn open(url: &str) {
-    as_console_user("/usr/bin/open", &[url]);
+pub fn open(url: &str) -> Result<()> {
+    as_console_user("/usr/bin/open", &[url])
 }
 
 fn xml_escape(text: &str) -> String {

@@ -51,8 +51,8 @@ pub fn logs(follow: bool, lines: u32) -> std::process::Command {
     command
 }
 
-pub fn open(url: &str) {
-    logbook::log(&format!("to open: {url}"));
+pub fn open(_url: &str) -> Result<()> {
+    bail!("opening the portal browser is unsupported on this platform")
 }
 
 pub fn install(_config: &Path) -> Result<()> {

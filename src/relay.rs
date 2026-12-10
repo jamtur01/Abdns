@@ -4,14 +4,15 @@
 //! Les noms du réseau local (`nas.lan`, inverse de 192.168.x.x…) vont toujours au DNS du
 //! réseau, sans être signalés.
 
+use std::io::{self, ErrorKind};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, anyhow, ensure};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::time::timeout;
 
@@ -21,12 +22,19 @@ use crate::{dns, logbook, read, rt};
 /// Requêtes ou connexions traitées en même temps ; au-delà, les nouvelles sont ignorées
 /// (le client réessaie).
 const MAX_ACTIVE: usize = 256;
+const FD_HEADROOM: usize = 64;
+const FDS_PER_SLOT: usize = 3;
+
+fn active_limit(open_files: Option<usize>) -> usize {
+    let Some(open_files) = open_files else { return MAX_ACTIVE };
+    (open_files.saturating_sub(FD_HEADROOM) / FDS_PER_SLOT).clamp(1, MAX_ACTIVE)
+}
 /// Taille du lot pour les notifications. Le journal couvre aussi les noms en excès.
 const MAX_PENDING: usize = 1000;
 const NETWORK_TIMEOUT: Duration = Duration::from_secs(2);
 const TCP_IDLE: Duration = Duration::from_secs(10);
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct PortalDeadline {
     monotonic: Instant,
     wall: SystemTime,
@@ -67,19 +75,24 @@ pub struct Shared {
     /// Domaines demandés en clair depuis le dernier relevé.
     pub clear: Mutex<Clear>,
     active: AtomicUsize,
+    active_limit: usize,
+    saturated: AtomicBool,
 }
 
 struct Slot(Arc<Shared>);
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        self.0.active.fetch_sub(1, Ordering::SeqCst);
+        let previous = self.0.active.fetch_sub(1, Ordering::Relaxed);
+        if previous <= self.0.active_limit / 2 + 1 {
+            self.0.saturated.store(false, Ordering::Relaxed);
+        }
     }
 }
 
 enum Route {
     Blocked,
-    Private { suffix: String, resolver: Option<SocketAddr> },
+    Private { suffix: String, resolver: Option<SocketAddr>, lan: Arc<Lan> },
     Encrypted,
     Network(Arc<Lan>, Option<String>),
 }
@@ -91,6 +104,8 @@ impl Shared {
             lan: RwLock::new(Arc::default()),
             clear: Mutex::new(Clear { path: clear_log, names: Vec::new(), omitted: 0 }),
             active: AtomicUsize::new(0),
+            active_limit: active_limit(crate::platform::open_file_limit()),
+            saturated: AtomicBool::new(false),
         })
     }
 
@@ -99,8 +114,11 @@ impl Shared {
     }
 
     fn slot(self: &Arc<Self>) -> Option<Slot> {
-        if self.active.fetch_add(1, Ordering::SeqCst) >= MAX_ACTIVE {
-            self.active.fetch_sub(1, Ordering::SeqCst);
+        if self.active.fetch_add(1, Ordering::Relaxed) >= self.active_limit {
+            self.active.fetch_sub(1, Ordering::Relaxed);
+            if !self.saturated.swap(true, Ordering::Relaxed) {
+                logbook::log(&format!("DNS relay saturated at {} active requests or connections", self.active_limit));
+            }
             return None;
         }
         Some(Slot(self.clone()))
@@ -114,7 +132,7 @@ impl Shared {
         if let Some(zone) = resolver.private_zone(name) {
             let on_network = lan.gateway == Some(zone.gateway)
                 && lan.dhcp_domain.as_ref().is_some_and(|domain| domain.eq_ignore_ascii_case(&zone.network_domain));
-            return Route::Private { suffix: zone.suffix.clone(), resolver: on_network.then_some(zone.resolver) };
+            return Route::Private { suffix: zone.suffix.clone(), resolver: on_network.then_some(zone.resolver), lan };
         }
         if dns::is_local(name, None) || lan.domains.iter().any(|domain| dns::is_local(name, Some(domain))) {
             return Route::Network(lan, None);
@@ -130,7 +148,7 @@ impl Shared {
 
         match self.route(name, &self.resolver()) {
             Route::Blocked => json!({ "route": "blocked" }),
-            Route::Private { suffix, resolver } => {
+            Route::Private { suffix, resolver, .. } => {
                 json!({ "route": "private", "suffix": suffix, "resolver": resolver })
             }
             Route::Network(lan, None) => json!({ "route": "local", "resolvers": lan.servers }),
@@ -159,24 +177,18 @@ impl Shared {
     async fn answer(self: &Arc<Self>, route: Route, resolver: &Resolver, query: &[u8], tcp: bool) -> Option<Vec<u8>> {
         match route {
             Route::Blocked => dns::blocked(query),
-            Route::Private { resolver, .. } => exchange_with(resolver?, query, tcp, NETWORK_TIMEOUT, || {}).await.ok(),
+            Route::Private { resolver, lan, .. } => {
+                let scope = NetworkSend { shared: self, lan: &lan, portal_name: None };
+                exchange_with(resolver?, query, tcp, NETWORK_TIMEOUT, Some(scope)).await.ok()
+            }
             Route::Encrypted => resolver.resolve(query).await,
             Route::Network(lan, name) => {
                 for &server in &lan.servers {
-                    let mut logged = None;
-                    let reply = exchange_with(server, query, tcp, NETWORK_TIMEOUT, || {
-                        if let Some(name) = &name {
-                            let (shared, lan, name) = (self.clone(), lan.clone(), name.clone());
-                            logged = Some(tokio::task::spawn_blocking(move || shared.record_clear(&lan.label, &name)));
-                        }
-                    })
-                    .await;
-                    if let Some(logged) = logged
-                        && let Err(error) = logged.await
-                    {
-                        logbook::log(&format!("cannot record plaintext query: {error}"));
+                    let scope = NetworkSend { shared: self, lan: &lan, portal_name: name.as_deref() };
+                    if send_when_current(Some(&scope), || Ok(())).is_err() {
+                        break;
                     }
-                    if let Ok(reply) = reply {
+                    if let Ok(reply) = exchange_with(server, query, tcp, NETWORK_TIMEOUT, Some(scope)).await {
                         return Some(reply);
                     }
                 }
@@ -186,23 +198,64 @@ impl Shared {
     }
 }
 
-/// Requête au DNS du réseau, depuis un fil hors du runtime (garde, tests).
-pub fn exchange(server: SocketAddr, query: &[u8], tcp: bool, limit: Duration) -> Result<Vec<u8>> {
-    rt::block_on(exchange_with(server, query, tcp, limit, || {}))
+struct NetworkSend<'a> {
+    shared: &'a Arc<Shared>,
+    lan: &'a Arc<Lan>,
+    portal_name: Option<&'a str>,
 }
 
-async fn exchange_with(server: SocketAddr, query: &[u8], tcp: bool, limit: Duration, sent: impl FnOnce()) -> Result<Vec<u8>> {
-    let reply =
-        if tcp { timeout(limit, exchange_tcp(server, query, sent)).await } else { timeout(limit, exchange_udp(server, query, sent)).await };
+fn send_when_current<T>(scope: Option<&NetworkSend<'_>>, send: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    let Some(scope) = scope else { return send() };
+    let current = read(&scope.shared.lan);
+    let portal_valid = scope.portal_name.is_none() || current.local_until.is_some_and(|deadline| !deadline.remaining().is_zero());
+    if !Arc::ptr_eq(&current, scope.lan) || !portal_valid {
+        return Err(io::Error::new(ErrorKind::PermissionDenied, "network DNS route expired or changed"));
+    }
+    // Hold the snapshot across the nonblocking send, never across an await.
+    send()
+}
+
+/// Requête au DNS du réseau, depuis un fil hors du runtime (garde, tests).
+pub fn exchange(server: SocketAddr, query: &[u8], tcp: bool, limit: Duration) -> Result<Vec<u8>> {
+    rt::block_on(exchange_with(server, query, tcp, limit, None))
+}
+
+async fn exchange_with(server: SocketAddr, query: &[u8], tcp: bool, limit: Duration, scope: Option<NetworkSend<'_>>) -> Result<Vec<u8>> {
+    let mut logged = None;
+    let sent = || {
+        if let Some(scope) = &scope
+            && let Some(name) = scope.portal_name
+        {
+            let (shared, lan, name) = (scope.shared.clone(), scope.lan.clone(), name.to_owned());
+            logged = Some(tokio::task::spawn_blocking(move || shared.record_clear(&lan.label, &name)));
+        }
+    };
+    let reply = if tcp {
+        timeout(limit, exchange_tcp(server, query, scope.as_ref(), sent)).await
+    } else {
+        timeout(limit, exchange_udp(server, query, scope.as_ref(), sent)).await
+    };
+    if let Some(logged) = logged
+        && let Err(error) = logged.await
+    {
+        logbook::log(&format!("cannot record plaintext query: {error}"));
+    }
     reply.map_err(|_| anyhow!("{server} did not answer"))?
 }
 
-async fn exchange_udp(server: SocketAddr, query: &[u8], sent: impl FnOnce()) -> Result<Vec<u8>> {
+async fn exchange_udp(server: SocketAddr, query: &[u8], scope: Option<&NetworkSend<'_>>, sent: impl FnOnce()) -> Result<Vec<u8>> {
     let local: SocketAddr = if server.is_ipv4() { ([0, 0, 0, 0], 0).into() } else { ([0u16; 8], 0).into() };
     let socket = UdpSocket::bind(local).await?;
     socket.connect(server).await?;
     let id = dns::id(query).context("missing DNS query ID")?;
-    socket.send(query).await?;
+    loop {
+        socket.writable().await?;
+        match send_when_current(scope, || socket.try_send(query)) {
+            Ok(_) => break,
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
     sent();
     let mut buf = vec![0; 65_535];
     loop {
@@ -222,18 +275,28 @@ async fn read_frame(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
     Ok(msg)
 }
 
-async fn write_frame(stream: &mut TcpStream, msg: &[u8]) -> std::io::Result<()> {
-    let len = u16::try_from(msg.len()).map_err(|_| std::io::Error::other("message too long"))?;
+async fn write_frame(stream: &mut TcpStream, msg: &[u8], scope: Option<&NetworkSend<'_>>) -> io::Result<()> {
+    let len = u16::try_from(msg.len()).map_err(|_| io::Error::other("message too long"))?;
     let mut frame = Vec::with_capacity(msg.len() + 2);
     frame.extend_from_slice(&len.to_be_bytes());
     frame.extend_from_slice(msg);
-    stream.write_all(&frame).await
+    let mut remaining = frame.as_slice();
+    while !remaining.is_empty() {
+        stream.writable().await?;
+        match send_when_current(scope, || stream.try_write(remaining)) {
+            Ok(0) => return Err(ErrorKind::WriteZero.into()),
+            Ok(size) => remaining = &remaining[size..],
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
-async fn exchange_tcp(server: SocketAddr, query: &[u8], sent: impl FnOnce()) -> Result<Vec<u8>> {
+async fn exchange_tcp(server: SocketAddr, query: &[u8], scope: Option<&NetworkSend<'_>>, sent: impl FnOnce()) -> Result<Vec<u8>> {
     let mut stream = TcpStream::connect(server).await?;
     let id = dns::id(query).context("missing DNS query ID")?;
-    write_frame(&mut stream, query).await?;
+    write_frame(&mut stream, query, scope).await?;
     sent();
     let reply = read_frame(&mut stream).await?;
     ensure!(dns::valid_response(query, &reply, id), "{server}: invalid DNS response");
@@ -285,7 +348,7 @@ async fn serve_tcp(listener: TcpListener, shared: Arc<Shared>) {
         tokio::spawn(async move {
             while let Ok(Ok(query)) = timeout(TCP_IDLE, read_frame(&mut stream)).await {
                 let Some(reply) = slot.0.resolve(&query, true).await.or_else(|| dns::servfail(&query)) else { return };
-                if !matches!(timeout(TCP_IDLE, write_frame(&mut stream, &reply)).await, Ok(Ok(()))) {
+                if !matches!(timeout(TCP_IDLE, write_frame(&mut stream, &reply, None)).await, Ok(Ok(()))) {
                     return;
                 }
             }
@@ -341,6 +404,32 @@ mod tests {
             Route::Encrypted | Route::Blocked | Route::Private { .. } => None,
             Route::Network(lan, _) => Some(lan.servers.clone()),
         }
+    }
+
+    #[test]
+    fn scoped_queries_are_rejected_when_the_network_or_portal_changes() {
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        client.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+        let resolver = client.local_addr().unwrap();
+        let query = dns::query(5, "example.com", 1);
+        let shared = shared(true, false);
+        let old_lan = read(&shared.lan).clone();
+        *shared.lan.write().unwrap() = Arc::new(Lan { local_until: Some(PortalDeadline::after(Duration::ZERO)), ..Lan::default() });
+        let expired_lan = read(&shared.lan).clone();
+        for (lan, portal_name) in [(&old_lan, None), (&expired_lan, Some("example.com"))] {
+            let scope = NetworkSend { shared: &shared, lan, portal_name };
+            let error = rt::block_on(exchange_with(resolver, &query, false, NETWORK_TIMEOUT, Some(scope))).unwrap_err();
+            assert_eq!(error.downcast_ref::<io::Error>().unwrap().kind(), ErrorKind::PermissionDenied);
+            let mut buf = [0; 512];
+            assert!(client.recv(&mut buf).is_err(), "the stale query was sent");
+        }
+    }
+
+    #[test]
+    fn relay_capacity_reserves_descriptors_for_control_and_logging() {
+        assert_eq!(active_limit(Some(256)), 64);
+        assert_eq!(active_limit(Some(1024)), MAX_ACTIVE);
+        assert_eq!(active_limit(None), MAX_ACTIVE);
     }
 
     #[test]
@@ -448,7 +537,7 @@ mod tests {
                 let mut msg = read_frame(&mut stream).await.unwrap();
                 msg[0] ^= answer_id_xor;
                 msg[2] |= u8::from(response) << 7;
-                write_frame(&mut stream, &msg).await.unwrap();
+                write_frame(&mut stream, &msg, None).await.unwrap();
             });
             let query = dns::query(0x0a0b, "example.com", 1);
             assert_eq!(exchange(addr, &query, true, Duration::from_secs(2)).is_ok(), ok);

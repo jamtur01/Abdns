@@ -62,7 +62,10 @@ next server after transport or protocol failure.
 
 If detection misses the portal or DoH works before sign-in, use `abdns mode local`
 to request a five-minute session and open the probe page. It requires an administrator
-and a network resolver. A network change ends the session. Use `abdns mode auto` or
+and a network resolver. A network change ends the session. A verified roam between
+access points on the same Wi-Fi and network keeps the original deadline. DoH connections
+are reopened after a network change or wake, and cached DNS answers stay available.
+Use `abdns mode auto` or
 `abdns mode encrypted` to end it yourself. If DoH becomes reachable after an outage,
 Abdns ends the session early. After a timeout, automatic login waits for a new
 network or DoH recovery before opening another session.
@@ -82,7 +85,10 @@ remains available. Local names can still use network DNS in every mode.
 | Fallback server in use / main server back | 1 each |
 | Configuration reloaded or ignored | 1 |
 
-On top of that, never more than 6 notifications in 10 minutes; the rest only goes to the log.
+Routine notifications are limited to six per ten minutes. Portal detection, the switch
+to plaintext, and the end of plaintext mode are delivered separately. The service log
+records why each portal session started or ended, whether the browser launcher succeeded,
+and when the relay reached its concurrency limit.
 
 ## Installation (macOS and Linux)
 

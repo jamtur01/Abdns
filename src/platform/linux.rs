@@ -434,30 +434,31 @@ fn session_command(uid: &str, name: &str, wayland: bool, program: &str, args: &[
 }
 
 /// En root : dans la session graphique. Sans être root (essais avec `--no-system`) : tel quel.
-fn as_session_user(program: &str, args: &[&str]) {
+fn as_session_user(program: &str, args: &[&str]) -> Result<()> {
     let command = if is_root() {
         let sessions = output("loginctl", &["list-sessions", "--no-legend"]).unwrap_or_default();
         let show = |id: &str| output("loginctl", &["show-session", id, "-p", "Type", "-p", "Active"]);
-        let Some((uid, name)) = graphical_session(&sessions, show) else { return };
+        let (uid, name) = graphical_session(&sessions, show).context("no graphical user session")?;
         let wayland = Path::new("/run/user").join(&uid).join("wayland-0").exists();
         session_command(&uid, &name, wayland, program, args)
     } else {
         std::iter::once(program).chain(args.iter().copied()).map(str::to_owned).collect()
     };
-    let status = Command::new(&command[0]).args(&command[1..]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
-    if let Err(error) = status {
-        logbook::log(&format!("{program}: {error}"));
-    }
+    let status = Command::new(&command[0]).args(&command[1..]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status()?;
+    ensure!(status.success(), "{program}: {status}");
+    Ok(())
 }
 
 pub fn notify(title: &str, body: &str) {
     logbook::log(&format!("notification: {title}"));
     let hint = format!("--hint=string:desktop-entry:{DESKTOP_ID}");
-    as_session_user("notify-send", &["--app-name=abdns", &hint, "--", title, body]);
+    if let Err(error) = as_session_user("notify-send", &["--app-name=abdns", &hint, "--", title, body]) {
+        logbook::log(&format!("notification delivery failed: {error}"));
+    }
 }
 
-pub fn open(url: &str) {
-    as_session_user("xdg-open", &[url]);
+pub fn open(url: &str) -> Result<()> {
+    as_session_user("xdg-open", &[url])
 }
 
 /// Argument de `ExecStart` : `%` et `$` doublés, guillemets si l'argument a un espace.

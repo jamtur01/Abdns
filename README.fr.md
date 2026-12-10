@@ -63,7 +63,10 @@ transport ou du protocole.
 Si la détection échoue ou que le DoH répond avant la connexion, utilisez
 `abdns mode local` pour demander une session de cinq minutes et ouvrir la page
 d’essai. Cette commande exige les droits d’administration et un résolveur réseau.
-Un changement de réseau met fin à la session. Utilisez `abdns mode auto` ou
+Un changement de réseau met fin à la session. Un changement de point d’accès confirmé
+sur le même réseau Wi-Fi conserve le délai initial. Les connexions DoH sont renouvelées
+au changement de réseau ou à la sortie de veille, et le cache DNS est conservé.
+Utilisez `abdns mode auto` ou
 `abdns mode encrypted` pour y mettre fin. Le retour du DoH après une panne
 termine la session plus tôt. Après expiration, l’ouverture automatique attend
 un changement de réseau ou le retour du DoH.
@@ -83,7 +86,10 @@ manuelle reste possible. Le DNS du réseau reste utilisé pour les noms locaux.
 | Secours utilisé / serveur principal rétabli | 1 chacun |
 | Configuration rechargée ou ignorée | 1 |
 
-En plus, jamais plus de 6 notifications en 10 minutes ; le reste va seulement au journal.
+Les notifications courantes sont limitées à six par tranche de dix minutes. La détection
+du portail, le passage en clair et la fin du mode en clair sont signalés séparément.
+Le journal du service indique les motifs de début et de fin de session, le résultat du
+lancement du navigateur et les saturations du relais.
 
 ## Installation (macOS et Linux)
 

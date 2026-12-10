@@ -40,6 +40,17 @@ mod other;
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub use other::*;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum NetworkEvent {
+    #[default]
+    None,
+    #[cfg(target_os = "macos")]
+    Refresh,
+    Wifi,
+    Link,
+    Wake,
+}
+
 #[cfg(target_os = "macos")]
 mod network_watch;
 #[cfg(target_os = "macos")]
@@ -51,9 +62,30 @@ pub struct NetworkWatch {}
 
 #[cfg(not(target_os = "macos"))]
 impl NetworkWatch {
-    pub fn changed(&mut self) -> bool {
-        false
+    pub(crate) fn changed(&mut self, _interface: Option<&str>) -> NetworkEvent {
+        NetworkEvent::None
     }
+
+    pub(crate) fn wifi_identity(&self, _interface: &str) -> Option<Vec<u8>> {
+        None
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn open_file_limit() -> Option<usize> {
+    let mut limits = std::mem::MaybeUninit::<libc::rlimit>::uninit();
+    // SAFETY: getrlimit fully initializes the pointed-to rlimit on success.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, limits.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: getrlimit succeeded.
+    let limits = unsafe { limits.assume_init() };
+    usize::try_from(limits.rlim_cur).ok()
+}
+
+#[cfg(not(unix))]
+pub(crate) fn open_file_limit() -> Option<usize> {
+    None
 }
 
 #[cfg(unix)]

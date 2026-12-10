@@ -22,11 +22,12 @@ use crate::config::Config;
 use crate::control::Signals;
 use crate::doh::Resolver;
 use crate::i18n::Text;
-use crate::platform::{self, Network};
+use crate::platform::{self, Network, NetworkEvent};
 use crate::relay::{Lan, PortalDeadline, Shared, exchange};
 use crate::{dns, logbook, write};
 
 const NETWORK_EVERY: u64 = 5;
+const WAKE_GAP: u64 = 30;
 const CHECK_EVERY: u64 = 30;
 const RETRY_AFTER: u64 = 3;
 const LOCAL_CHECK_EVERY: u64 = 10;
@@ -156,6 +157,12 @@ fn summary(names: &[String]) -> (String, usize) {
     (names[..names.len().min(NAMES_SHOWN)].join(", "), names.len().saturating_sub(NAMES_SHOWN))
 }
 
+#[derive(Clone, Copy)]
+enum Notice {
+    Routine,
+    Protection,
+}
+
 /// Au plus `NOTICES_PER_WINDOW` notifications par fenêtre ; les autres vont au journal seul.
 #[derive(Default)]
 struct Limiter {
@@ -163,7 +170,10 @@ struct Limiter {
 }
 
 impl Limiter {
-    fn allow(&mut self, now: u64) -> bool {
+    fn allow(&mut self, now: u64, notice: Notice) -> bool {
+        if let Notice::Protection = notice {
+            return true;
+        }
         while self.sent.front().is_some_and(|&t| now.saturating_sub(t) >= NOTICE_WINDOW) {
             self.sent.pop_front();
         }
@@ -191,6 +201,8 @@ pub struct Guard {
     text: Text,
     network: Option<Network>,
     network_watch: platform::NetworkWatch,
+    wifi_identity: Option<Vec<u8>>,
+    last_tick: u64,
     dns_coverage: Option<bool>,
     local: bool,
     failures: u32,
@@ -227,6 +239,8 @@ impl Guard {
             text,
             network: None,
             network_watch: platform::NetworkWatch::default(),
+            wifi_identity: None,
+            last_tick: logbook::now(),
             dns_coverage: None,
             local: false,
             failures: 0,
@@ -247,8 +261,8 @@ impl Guard {
         }
     }
 
-    fn notify(&mut self, now: u64, title: &str, body: &str) {
-        if self.limiter.allow(now) && self.system {
+    fn notify(&mut self, now: u64, notice: Notice, title: &str, body: &str) {
+        if self.limiter.allow(now, notice) && self.system {
             platform::notify(title, body);
         } else {
             logbook::log(&format!("notification held back: {title}"));
@@ -272,22 +286,41 @@ impl Guard {
     }
 
     fn set_local_mode(&self, until: Option<PortalDeadline>) {
-        if let Ok(mut lan) = self.shared.lan.write() {
+        if let Ok(mut lan) = self.shared.lan.write()
+            && lan.local_until != until
+        {
             Arc::make_mut(&mut lan).local_until = until;
         }
     }
 
     fn start_portal(&mut self, now: u64, manual: bool, reachable: bool, destination: String) {
+        if let Some(session) = &mut self.portal_session {
+            if manual {
+                session.manual = true;
+                self.open_portal_browser(destination);
+            }
+            return;
+        }
         let deadline = PortalDeadline::after(PORTAL_SESSION);
         self.portal_session = Some(PortalSession { deadline, manual, saw_doh_outage: !reachable });
+        let source = if manual { "manual request" } else { "captive portal detected" };
+        logbook::log(&format!("portal session started: {source}"));
         self.portal_used = true;
         let reason = if manual { self.text.forced_local() } else { self.text.no_encrypted() };
         self.go_local(now, &reason, deadline);
-        self.notify(now, &self.text.portal_title(), &self.text.portal_body());
-        if self.system
-            && let Err(error) = thread::Builder::new().spawn(move || platform::open(&destination))
-        {
-            logbook::log(&format!("cannot start portal browser: {error}"));
+        self.notify(now, Notice::Protection, &self.text.portal_title(), &self.text.portal_body());
+        self.open_portal_browser(destination);
+    }
+
+    fn open_portal_browser(&self, destination: String) {
+        if !self.system {
+            return;
+        }
+        if let Err(error) = thread::Builder::new().spawn(move || match platform::open(&destination) {
+            Ok(()) => logbook::log("portal browser launch requested successfully"),
+            Err(error) => logbook::log(&format!("portal browser launch failed: {error}")),
+        }) {
+            logbook::log(&format!("cannot start portal browser worker: {error}"));
         }
     }
 
@@ -303,20 +336,21 @@ impl Guard {
         self.next_report = now + FIRST_NAMES_AFTER;
         self.next_reminder = now + REMINDER_EVERY;
         let body = self.text.clear_body(reason, &self.network_label());
-        self.notify(now, &self.text.clear_title(), &body);
+        self.notify(now, Notice::Protection, &self.text.clear_title(), &body);
     }
 
-    fn go_encrypted(&mut self, now: u64) {
+    fn go_encrypted(&mut self, now: u64, reason: &str) {
         self.set_local_mode(None);
         self.portal_session = None;
         if !self.local {
             return;
         }
+        logbook::log(&format!("portal session ended: {reason}"));
         self.report_clear(now);
         self.local = false;
         let minutes = now.saturating_sub(self.local_since).div_ceil(60);
         let body = self.text.restored_body(minutes, self.clear_total);
-        self.notify(now, &self.text.restored_title(), &body);
+        self.notify(now, Notice::Protection, &self.text.restored_title(), &body);
     }
 
     /// Domaines partis en clair depuis le dernier relevé : tous au journal, les nouveaux en
@@ -339,7 +373,7 @@ impl Guard {
         if !fresh.is_empty() {
             let (shown, more) = summary(&fresh);
             let body = self.text.names(&shown, more);
-            self.notify(now, &self.text.names_title(), &body);
+            self.notify(now, Notice::Routine, &self.text.names_title(), &body);
         }
     }
 
@@ -351,7 +385,7 @@ impl Guard {
                 if self.fallback_notified {
                     self.fallback_notified = false;
                     let body = self.text.primary_back_body(resolver.name(0));
-                    self.notify(now, &self.text.primary_back_title(), &body);
+                    self.notify(now, Notice::Routine, &self.text.primary_back_title(), &body);
                 }
             }
             Some(index) => {
@@ -359,7 +393,7 @@ impl Guard {
                 if !self.fallback_notified && now.saturating_sub(since) >= FALLBACK_NOTICE_AFTER {
                     self.fallback_notified = true;
                     let body = self.text.fallback_body(resolver.name(0), resolver.name(index));
-                    self.notify(now, &self.text.fallback_title(), &body);
+                    self.notify(now, Notice::Routine, &self.text.fallback_title(), &body);
                 }
             }
             None => {}
@@ -400,7 +434,7 @@ impl Guard {
             if manual_requested {
                 logbook::log("portal login requested, but the network announces no DNS");
             }
-            self.go_encrypted(now);
+            self.go_encrypted(now, "network DNS unavailable");
             return false;
         }
         if manual_requested {
@@ -409,7 +443,7 @@ impl Guard {
         }
         let Some(session) = &mut self.portal_session else { return false };
         if reachable && session.saw_doh_outage {
-            self.go_encrypted(now);
+            self.go_encrypted(now, "encrypted DNS reachable");
             return false;
         }
         session.saw_doh_outage |= !reachable;
@@ -426,7 +460,7 @@ impl Guard {
             if !self.local_disabled_notified {
                 self.local_disabled_notified = true;
                 let body = self.text.local_disabled_body(&self.network_label());
-                self.notify(now, &self.text.no_encrypted(), &body);
+                self.notify(now, Notice::Routine, &self.text.no_encrypted(), &body);
             }
             return;
         }
@@ -473,11 +507,12 @@ impl Guard {
         }
     }
 
-    fn set_network(&mut self, current: Option<Network>, now: u64, association_changed: bool) {
-        if !association_changed && current == self.network {
-            return;
+    fn set_network(&mut self, current: Option<Network>, now: u64, reason: Option<&str>) -> bool {
+        if reason.is_none() && current == self.network {
+            return false;
         }
-        self.go_encrypted(now);
+        let reason = reason.unwrap_or("network changed");
+        self.go_encrypted(now, reason);
         self.failures = 0;
         self.next_check = now;
         self.portal_used = false;
@@ -497,6 +532,48 @@ impl Guard {
             .unwrap_or_default();
         *write(&self.shared.lan) = Arc::new(lan);
         self.network = current;
+        if let Err(error) = self.shared.resolver().reconnect() {
+            logbook::log(&format!("cannot refresh DoH connections: {error:#}"));
+        } else {
+            logbook::log(&format!("DoH connections refreshed: {reason}"));
+        }
+        true
+    }
+
+    fn apply_network_snapshot(&mut self, network: Option<Network>, wifi: Option<Vec<u8>>, event: NetworkEvent, now: u64) -> bool {
+        let association_changed =
+            event == NetworkEvent::Link || wifi != self.wifi_identity || (event == NetworkEvent::Wifi && wifi.is_none());
+        self.wifi_identity = wifi;
+        let reason = if event == NetworkEvent::Wake {
+            Some("system resumed")
+        } else if association_changed {
+            Some("network changed")
+        } else {
+            None
+        };
+        self.set_network(network, now, reason)
+    }
+
+    fn refresh_network(&mut self, now: u64, reload: bool, event: NetworkEvent) -> bool {
+        let previous_lan = (event != NetworkEvent::None).then(|| std::mem::take(&mut *write(&self.shared.lan)));
+        let current = platform::network(&self.config);
+        let wifi = current.as_ref().and_then(|network| self.network_watch.wifi_identity(&network.interface));
+        let changed = self.apply_network_snapshot(current, wifi, event, now);
+        if !changed && let Some(previous) = previous_lan {
+            *write(&self.shared.lan) = Arc::new((*previous).clone());
+        }
+        self.reload(now, reload);
+        self.keep_system_dns();
+        let coverage = self
+            .network
+            .as_ref()
+            .filter(|_| self.system)
+            .and_then(|network| platform::system_dns_uses_relay(&self.config, &network.interface));
+        if coverage != self.dns_coverage {
+            self.dns_coverage = coverage;
+            self.next_check = now;
+        }
+        changed
     }
 
     /// Le réglage du DNS du poste peut être défait par un autre service : il est refait.
@@ -520,7 +597,7 @@ impl Guard {
             logbook::log(&format!("configuration ignored: {error:#}"));
             let first_line = format!("{error:#}").lines().next().unwrap_or_default().to_owned();
             let body = self.text.invalid_config_body(&first_line);
-            self.notify(now, &self.text.invalid_config_title(), &body);
+            self.notify(now, Notice::Routine, &self.text.invalid_config_title(), &body);
         }
     }
 
@@ -534,7 +611,7 @@ impl Guard {
         logbook::prepare_clear_log(&next.clear_log)?;
         let services_changed = next.network_services != self.config.network_services;
         if !next.local_fallback && self.portal_session.as_ref().is_none_or(|portal| !portal.manual) {
-            self.go_encrypted(now);
+            self.go_encrypted(now, "automatic fallback disabled");
         }
         if let Ok(mut shared) = self.shared.resolver.write() {
             *shared = resolver;
@@ -556,7 +633,7 @@ impl Guard {
         let names: Vec<&str> = self.config.server.iter().map(|s| s.name.as_str()).collect();
         logbook::log(&format!("configuration reloaded; servers: {}", names.join(", ")));
         let body = self.text.reloaded_body(&names.join(" → "));
-        self.notify(now, &self.text.reloaded_title(), &body);
+        self.notify(now, Notice::Routine, &self.text.reloaded_title(), &body);
         Ok(())
     }
 
@@ -570,36 +647,33 @@ impl Guard {
         if mode.is_some() {
             self.next_check = now;
         }
-        if mode == Some(Force::Auto)
-            || mode == Some(Force::Encrypted)
-            || self.portal_session.as_ref().is_some_and(|portal| portal.deadline.remaining().is_zero())
-        {
-            self.go_encrypted(now);
+        if matches!(mode, Some(Force::Auto | Force::Encrypted)) {
+            self.go_encrypted(now, "mode changed by user");
+            self.next_check = now;
+        } else if self.portal_session.as_ref().is_some_and(|portal| portal.deadline.remaining().is_zero()) {
+            self.go_encrypted(now, "deadline reached");
             self.next_check = now;
         }
-        let association_changed = self.system && self.network_watch.changed();
-        if association_changed || now >= self.next_network {
+        let woke = self.system && now.saturating_sub(self.last_tick) > WAKE_GAP;
+        self.last_tick = now;
+        let event = if woke {
+            NetworkEvent::Wake
+        } else if self.system {
+            self.network_watch.changed(self.network.as_ref().map(|network| network.interface.as_str()))
+        } else {
+            NetworkEvent::None
+        };
+        let mut changed = false;
+        if event != NetworkEvent::None || now >= self.next_network {
             self.next_network = now + NETWORK_EVERY;
-            if association_changed && let Ok(mut lan) = self.shared.lan.write() {
-                let lan = Arc::make_mut(&mut lan);
-                lan.local_until = None;
-                lan.gateway = None;
-            }
-            self.set_network(platform::network(&self.config), now, association_changed);
-            self.reload(now, reload);
-            self.keep_system_dns();
-            let coverage = self
-                .network
-                .as_ref()
-                .filter(|_| self.system)
-                .and_then(|network| platform::system_dns_uses_relay(&self.config, &network.interface));
-            if coverage != self.dns_coverage {
-                self.dns_coverage = coverage;
-                self.next_check = now;
-            }
+            changed = self.refresh_network(now, reload, event);
+        }
+        let manual_requested = mode == Some(Force::Local);
+        if manual_requested && changed {
+            logbook::log("portal login request canceled because the network changed; retry on the new network");
         }
         if now >= self.next_check {
-            self.check(now, mode == Some(Force::Local) && !association_changed);
+            self.check(now, manual_requested && !changed);
         }
         if !self.local {
             return;
@@ -612,7 +686,7 @@ impl Guard {
             self.next_reminder = now + REMINDER_EVERY;
             let minutes = now.saturating_sub(self.local_since) / 60;
             let body = self.text.still_clear_body(minutes, &self.network_label());
-            self.notify(now, &self.text.still_clear_title(), &body);
+            self.notify(now, Notice::Routine, &self.text.still_clear_title(), &body);
         }
     }
 
@@ -621,8 +695,11 @@ impl Guard {
             self.tick(logbook::now());
             thread::sleep(Duration::from_secs(1));
         }
-        let now = logbook::now();
-        self.report_clear(now);
+        if self.local {
+            self.set_local_mode(None);
+            logbook::log("portal session ended: daemon stopping");
+        }
+        self.report_clear(logbook::now());
     }
 }
 
@@ -656,9 +733,11 @@ mod tests {
     #[test]
     fn notifications_are_capped() {
         let mut limiter = Limiter::default();
-        assert!((0..NOTICES_PER_WINDOW).all(|i| limiter.allow(100 + i as u64)));
-        assert!(!limiter.allow(200));
-        assert!(limiter.allow(100 + NOTICE_WINDOW));
+        assert!((0..NOTICES_PER_WINDOW).all(|i| limiter.allow(100 + i as u64, Notice::Routine)));
+        assert!(!limiter.allow(200, Notice::Routine));
+        assert!(limiter.allow(200, Notice::Protection));
+        assert!(!limiter.allow(200, Notice::Routine));
+        assert!(limiter.allow(100 + NOTICE_WINDOW, Notice::Routine));
     }
 
     #[test]
@@ -687,7 +766,7 @@ mod tests {
         let shared = Shared::new(Resolver::new(&config).unwrap(), config.clear_log.clone());
         let mut guard = Guard::new(Arc::new(config), PathBuf::new(), false, shared, Arc::new(Signals::default()));
         for _ in 0..NOTICES_PER_WINDOW {
-            assert!(guard.limiter.allow(0));
+            assert!(guard.limiter.allow(0, Notice::Routine));
         }
         guard
     }
@@ -704,11 +783,16 @@ mod tests {
             scope_id: 0,
             domains: Vec::new(),
         };
-        guard.set_network(Some(network.clone()), 1, false);
+        guard.apply_network_snapshot(Some(network.clone()), Some(vec![1]), NetworkEvent::Link, 1);
         guard.start_portal(2, true, true, PORTAL_PROBE.to_owned());
         guard.failures = 2;
+        let deadline = guard.portal_session.as_ref().unwrap().deadline.remaining();
+        assert!(!guard.apply_network_snapshot(Some(network.clone()), Some(vec![1]), NetworkEvent::Wifi, 3));
+        guard.start_portal(3, true, true, PORTAL_PROBE.to_owned());
+        let remaining = guard.portal_session.as_ref().unwrap().deadline.remaining();
+        assert!(!remaining.is_zero() && remaining <= deadline);
         assert!(guard.shared.lan.read().unwrap().local_until.is_some());
-        guard.set_network(Some(network), 3, true);
+        assert!(guard.apply_network_snapshot(Some(network), Some(vec![2]), NetworkEvent::Wifi, 4));
         assert!(guard.shared.lan.read().unwrap().local_until.is_none());
         assert!(!guard.local);
         assert!(guard.portal_session.is_none());
