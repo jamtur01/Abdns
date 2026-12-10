@@ -29,6 +29,9 @@ On network changes and wake, DoH connections reopen while DNS answers remain cac
 The service log records portal session reasons, browser launch outcomes, and relay saturation.
 The local blocklist applies before cache lookup and forwarding in every mode.
 .PP
+On macOS and Linux, periodic DoH health checks pause when there is no default route
+and resume as soon as the daemon detects a route.
+.PP
 The configuration is checked approximately every five seconds. An orderly shutdown
 restores the DNS settings the daemon changed. A sudden exit can leave system DNS pointing at
 the relay until it restarts or DNS is reset.

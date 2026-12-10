@@ -298,6 +298,9 @@ Non. Homebrew, l'archive d'une version et `make install` fonctionnent sans.
 
 Un seul service Abdns à la fois peut gérer le DNS du système.
 
+Sous macOS et Linux, le service suspend les sondes DoH périodiques en l’absence de route
+par défaut et les reprend dès qu’il en détecte une.
+
 Abdns enregistre les réglages DNS avant de prendre la main et les réconcilie au
 redémarrage. Sous macOS, un changement d'association Wi-Fi détecté met fin au repli. Sous
 Linux, les domaines de recherche sont conservés.
