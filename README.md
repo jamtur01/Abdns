@@ -57,7 +57,8 @@ next server after transport or protocol failure.
 
 1. You join the Wi-Fi of a train or hotel. Before you sign in, the network blocks every server in your list.
 2. After two failed DoH checks, Abdns tries to verify a captive portal using the network resolver. A detected portal starts a plaintext DNS session for up to five minutes.
-3. It fetches Apple's HTTP test page. For recognized portal responses, it opens the HTTP(S) redirect target or the probe page in your browser.
+3. It fetches Apple's HTTP test page and accepts CRLF and LF line endings in the response headers.
+   For recognized portal responses, it opens the HTTP(S) redirect target or the probe page.
 4. Once you are signed in, your encrypted servers become reachable again. Abdns checks roughly every 10 s in plaintext mode and reports when it switches back.
 
 If the page fails to load or the window expires, run `sudo abdns mode local` to

@@ -123,7 +123,15 @@ fn portal(dns: &[SocketAddr]) -> Option<String> {
 }
 
 fn portal_destination(response: &str) -> Option<String> {
-    let (headers, body) = response.split_once("\r\n\r\n")?;
+    let mut lines = response.split_inclusive('\n');
+    let mut end = 0;
+    let (headers, body) = loop {
+        let line = lines.next()?;
+        if matches!(line, "\n" | "\r\n") {
+            break (&response[..end], &response[end + line.len()..]);
+        }
+        end += line.len();
+    };
     let mut lines = headers.lines();
     let mut status = lines.next()?.split_whitespace();
     if !status.next()?.starts_with("HTTP/1.") {
@@ -805,6 +813,13 @@ mod tests {
             Some("https://login.example/sign-in"),
         );
         assert!(portal_destination("HTTP/1.0 302 Found\r\nLocation: file:///example\r\n\r\n").is_none());
+        assert_eq!(portal_destination("HTTP/1.0 200 OK\nContent-Length: 16\n\n<p>Sign in</p>\n\n").as_deref(), Some(PORTAL_PROBE),);
+        assert_eq!(
+            portal_destination("HTTP/1.0 302 Found\r\nLocation: /sign-in\n\r\n").as_deref(),
+            Some("http://captive.apple.com/sign-in"),
+        );
+        assert!(portal_destination("HTTP/1.0 200 OK\n\nSuccess").is_none());
+        assert!(portal_destination("HTTP/1.0 200 OK\nContent-Length: 16\n<p>Sign in</p>").is_none());
     }
 
     fn test_guard() -> Guard {
