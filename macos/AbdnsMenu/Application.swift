@@ -177,7 +177,6 @@ final class StatusMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
         icon?.isTemplate = true
         item.button?.image = icon
         item.button?.title = icon == nil ? "DNS" : ""
-        item.button?.toolTip = presentation.title
         item.button?.setAccessibilityLabel(presentation.title)
 
         set(network, snapshot?.network.map { String(localized: "Network: \($0.name) (\($0.interface))") })
