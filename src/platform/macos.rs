@@ -214,6 +214,7 @@ impl SavedDns {
     ) -> Result<()> {
         let current = current?;
         let (previous, applied) = self.settings(configured);
+        ensure!(!applied.is_empty(), "missing listener addresses for {service}; restore the configuration to retry");
         if current == applied {
             ensure!(write(previous), "cannot restore DNS for {service}");
         } else {
@@ -225,20 +226,21 @@ impl SavedDns {
 
 /// Rétablit les réglages manuels précédents des services que le relais cesse de gérer.
 pub fn set_system_dns(config: &Config, relay: bool) -> Result<()> {
-    let _write = DNS_WRITE.try_lock().map_err(|_| anyhow::anyhow!("system DNS is already being updated"))?;
-    let mut journal = DnsJournal::<SavedDns>::load(Path::new(DNS_JOURNAL))?;
-    if !relay && journal.entries.is_empty() {
-        return Ok(());
-    }
     let mut ips: Vec<_> = config.listen.iter().map(|a| a.ip().to_string()).collect();
     ips.dedup();
+    update_services(if relay { &config.network_services } else { &[] }, &ips)
+}
+
+fn update_services(services: &[String], ips: &[String]) -> Result<()> {
+    let _write = DNS_WRITE.try_lock().map_err(|_| anyhow::anyhow!("system DNS is already being updated"))?;
+    let mut journal = DnsJournal::<SavedDns>::load(Path::new(DNS_JOURNAL))?;
     let mut failures = Vec::new();
     let before = journal.entries.len();
     journal.entries.retain(|service, saved| {
-        if relay && config.network_services.contains(service) {
+        if services.contains(service) {
             return true;
         }
-        if let Err(error) = saved.restore(service, &ips, manual_dns(service), |previous| write_dns(service, previous)) {
+        if let Err(error) = saved.restore(service, ips, manual_dns(service), |previous| write_dns(service, previous)) {
             failures.push(format!("{error:#}"));
             return true;
         }
@@ -247,11 +249,11 @@ pub fn set_system_dns(config: &Config, relay: bool) -> Result<()> {
     if journal.entries.len() != before {
         journal.save()?;
     }
-    if relay {
+    if !services.is_empty() {
         let known = output("/usr/sbin/networksetup", &["-listallnetworkservices"]).context("networksetup")?;
-        for service in &config.network_services {
+        for service in services {
             if known.lines().any(|l| l.trim_start_matches('*') == service)
-                && let Err(error) = take_over_dns(service, &ips, &mut journal)
+                && let Err(error) = take_over_dns(service, ips, &mut journal)
             {
                 failures.push(format!("{error:#}"));
             }
@@ -405,10 +407,10 @@ pub fn uninstall(config: Option<&Config>) -> Result<()> {
             std::fs::remove_file(path).with_context(|| format!("cannot remove {path} (run with sudo)"))?;
         }
     }
-    if let Some(config) = config {
-        set_system_dns(config, false)?;
+    match config {
+        Some(config) => set_system_dns(config, false),
+        None => update_services(&[], &[]),
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -510,6 +512,8 @@ resolver #1
             })
             .unwrap();
         assert!(restored_dhcp);
+        assert!(legacy.restore("Wi-Fi", &[], Ok(Vec::new()), |_| panic!("unknown legacy owner")).is_err());
+        saved.restore("Wi-Fi", &[], Ok(applied), |servers| servers == previous).unwrap();
     }
 
     #[test]
