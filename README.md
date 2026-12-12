@@ -38,7 +38,7 @@ applications ──► abdns (127.0.0.1:53) ──DoH──► server 1 (your re
 | Name of the local network (`nas.lan`, `printer.local`, `router.home.arpa`, DHCP domain, reverse lookup of a private address such as 192.168.x.x) | Sent to the network resolver when available. Otherwise the query fails locally. These names are excluded from reports |
 | DNSSEC failure (SERVFAIL from your resolver) | Stays an error: never a reason to switch to clear |
 | The configuration file changes | Checked roughly every 5 s. Invalid changes are reported and the previous configuration stays active |
-| abdns stops normally | The daemon restores the settings it changed and reports restoration errors. Saved settings survive a daemon restart |
+| abdns stops normally | The daemon restores the settings it changed and reports restoration errors. Saved settings survive a daemon restart. On macOS, a later manual change (including a return to DHCP) takes precedence |
 
 ### Encrypted query timeout
 

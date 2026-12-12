@@ -76,8 +76,10 @@ fn run(config_path: &Path, system: bool) -> Result<()> {
         let owner = std::thread::current().id();
         let default = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            if std::thread::current().id() == owner {
-                platform::set_system_dns(&config, false).ok();
+            if std::thread::current().id() == owner
+                && let Err(error) = platform::set_system_dns(&config, false)
+            {
+                logbook::log(&format!("cannot restore system DNS: {error:#}"));
             }
             default(info);
         }));
@@ -98,7 +100,9 @@ fn run(config_path: &Path, system: bool) -> Result<()> {
         Ok(shared) => shared,
         Err(error) => {
             if system {
-                platform::set_system_dns(&config, false).ok();
+                if let Err(error) = platform::set_system_dns(&config, false) {
+                    logbook::log(&format!("cannot restore system DNS: {error:#}"));
+                }
                 notify_failure(&config, &error);
             }
             return Err(error);
