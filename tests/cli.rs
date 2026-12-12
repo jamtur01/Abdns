@@ -121,6 +121,34 @@ fn commands_that_need_the_service_say_so_when_it_is_not_running() {
 }
 
 #[test]
+fn listener_test_accepts_valid_dns_answers_even_without_control() {
+    use std::net::UdpSocket;
+    use std::time::Duration;
+
+    let dir = Dir::new("listener-test");
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let config = write_config(&dir, socket.local_addr().unwrap().port(), "offline");
+    for code in [0, 3] {
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut packet = [0; 512];
+                let (size, client) = socket.recv_from(&mut packet).unwrap();
+                packet[2] |= 0x80;
+                packet[3] = code;
+                socket.send_to(&packet[..size], client).unwrap();
+            });
+            let out = run(&config, &["--json", "test"], "");
+            assert_eq!(out.status.code(), Some(1), "control is unavailable");
+            let results: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(results[0]["ok"], false);
+            assert_eq!(results[1]["ok"], true);
+            assert_eq!(results[1]["rcode"], code);
+        });
+    }
+}
+
+#[test]
 fn mode_rejects_an_unknown_mode_before_asking_the_service() {
     let dir = Dir::new("mode");
     let config = write_config(&dir, free_port(), "a");

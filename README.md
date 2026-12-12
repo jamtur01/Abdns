@@ -235,7 +235,7 @@ upstream if you also rely on resolver-side filtering.
 
 ```sh
 abdns status                  # daemon status, active interface coverage, mode and resolvers
-abdns test                    # query every server now, with its response time
+abdns test                    # test each upstream and send a fresh UDP query through the local listener
 abdns check                   # validate the configuration file, like sshd -t
 abdns mode local              # request a five-minute captive-portal session
 abdns mode encrypted          # forbid plaintext fallback for ordinary names

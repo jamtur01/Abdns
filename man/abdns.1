@@ -26,7 +26,7 @@ Show the relay policy without querying DNS. On macOS also show matching
 supplemental resolver configuration. Requires access to the daemon's socket.
 .TP
 .B test
-Query every server now and print its response time. Exits with status 1 if one fails.
+Probe every upstream and send a fresh DNS query using UDP and a four-second timeout. The check prefers a loopback listener, uses loopback for a wildcard bind, and otherwise queries the first configured address. NOERROR and NXDOMAIN both indicate a successful DNS exchange. A SERVFAIL reply means the listener answered but resolution failed. The JSON array lists upstreams first and the listener last. Exits with status 1 if a check fails.
 .TP
 .BR mode " " auto | encrypted | local
 Select a mode. \fBlocal\fR requests up to five minutes of network DNS for portal login.

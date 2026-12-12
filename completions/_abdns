@@ -6,7 +6,7 @@ _abdns() {
     commands=(
         'status:mode, servers, network, names sent in clear'
         'explain:show which resolver would handle a name'
-        'test:query every server now and show its response time'
+        'test:test the local listener and upstreams'
         'mode:force a mode (auto, encrypted, local)'
         'reload:read the configuration again now'
         'check:validate the configuration file'

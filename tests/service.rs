@@ -161,6 +161,9 @@ fn service_lifecycle() {
     let tested_json = run(&config, &["--json", "test"], "");
     assert_eq!(tested_json.status.code(), Some(1));
     let results: serde_json::Value = serde_json::from_slice(&tested_json.stdout).expect("JSON test results");
+    assert_eq!(results[1]["kind"], "listener");
+    assert_eq!(results[1]["rcode"], 2);
+    assert_eq!(results[1]["ok"], false);
     assert_eq!(results[0]["ok"], false);
     let error = results[0]["error"].as_str().expect("transport stage in diagnostics");
     assert!(error.contains("TCP") && !error.contains("127.0.0.1"), "{error}");
