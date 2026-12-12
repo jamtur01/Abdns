@@ -234,7 +234,7 @@ aussi le filtrage côté résolveur.
 
 ```sh
 abdns status                  # état du service, couverture de l’interface active, mode et serveurs
-abdns test                    # interroge chaque serveur maintenant, avec son temps de réponse
+abdns test                    # teste chaque serveur et envoie une requête UDP inédite au relais local
 abdns check                   # vérifie le fichier de configuration, comme sshd -t
 abdns mode local              # demande une session de portail de cinq minutes
 abdns mode encrypted          # interdit le secours en clair pour les noms ordinaires

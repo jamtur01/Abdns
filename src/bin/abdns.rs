@@ -11,12 +11,12 @@ use abdns::guard;
 use abdns::i18n::{Lang, Text};
 use abdns::platform;
 use anyhow::{Context, Result, bail, ensure};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 const USAGE: &str = "Usage: abdns [--config FILE] [--json] <command>
   status                       mode, servers, network, names sent in clear
   explain NAME                 show system DNS and the relay policy for a name
-  test                         query every server now and show its response time
+  test                         query the local listener and each upstream
   mode auto|encrypted|local    select automatic, encrypted, or temporary portal DNS (administrators); auto by default
   reload                       read the configuration again now (administrators)
   check                        validate the configuration file, like sshd -t
@@ -118,11 +118,70 @@ fn explain(config: &Config, name: &str, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn print_test(results: &Value) {
-    for server in results.as_array().into_iter().flatten() {
+/// Interroge le relais depuis le processus client, indépendamment du canal de commande.
+fn listener_test(config: &Config) -> Value {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::time::{Duration, Instant};
+
+    let name = say(config.language, "Local listener", "Relais local");
+    let mut addr =
+        config.listen.iter().find(|addr| addr.ip().is_loopback() || addr.ip().is_unspecified()).copied().unwrap_or(config.listen[0]);
+    if addr.ip().is_unspecified() {
+        addr.set_ip(if addr.is_ipv4() { Ipv4Addr::LOCALHOST.into() } else { Ipv6Addr::LOCALHOST.into() });
+    }
+    let query = abdns::dns::query(0x6162, &guard::probe_name(), 1);
+    let started = Instant::now();
+    let mut row = json!({ "kind": "listener", "name": name, "address": addr, "ok": false });
+    match abdns::relay::exchange(addr, &query, false, Duration::from_secs(4)) {
+        Ok(reply) => {
+            let code = abdns::dns::rcode(&reply);
+            row["rcode"] = json!(code);
+            match code {
+                Some(0 | abdns::dns::NXDOMAIN) => row["ok"] = json!(true),
+                Some(abdns::dns::SERVFAIL) => row["error"] = json!("SERVFAIL"),
+                Some(other) => row["error"] = json!(format!("unexpected DNS RCODE {other}")),
+                None => row["error"] = json!("missing DNS response code"),
+            }
+        }
+        Err(error) => row["error"] = json!(format!("{error:#}")),
+    }
+    row["ms"] = json!(started.elapsed().as_millis());
+    row
+}
+
+fn run_test(config: &Config, json: bool) -> Result<()> {
+    let listener = listener_test(config);
+    let mut results = match ask(config, &Request::Test) {
+        Ok(Value::Array(upstreams)) => upstreams,
+        Ok(_) => bail!("invalid upstream test results"),
+        Err(error) if !json => {
+            print_test(&[listener]);
+            return Err(error);
+        }
+        Err(error) => vec![json!({ "kind": "control", "name": "Upstream tests", "ok": false, "error": format!("{error:#}") })],
+    };
+    results.push(listener);
+    if json {
+        println!("{}", serde_json::to_string_pretty(&results)?);
+    } else {
+        print_test(&results);
+    }
+    if results.iter().any(|row| row["ok"] != true) {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+fn print_test(results: &[Value]) {
+    for server in results {
         let name = server["name"].as_str().unwrap_or("?");
         if server["ok"] == true {
-            println!("✓ {name:<28}{:>6} ms", server["ms"]);
+            let answer = match server["rcode"].as_u64() {
+                Some(0) => " NOERROR",
+                Some(3) => " NXDOMAIN",
+                _ => "",
+            };
+            println!("✓ {name:<28}{:>6} ms{answer}", server["ms"]);
         } else {
             println!("✗ {name:<28}{}", server["error"].as_str().unwrap_or("error"));
         }
@@ -249,19 +308,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         ["explain", name] => explain(&read()?, name, json),
-        ["test"] => {
-            let config = read()?;
-            let results = ask(&config, &Request::Test)?;
-            if json {
-                println!("{results:#}");
-            } else {
-                print_test(&results);
-            }
-            if results.as_array().into_iter().flatten().any(|server| server["ok"] != true) {
-                std::process::exit(1);
-            }
-            Ok(())
-        }
+        ["test"] => run_test(&read()?, json),
         ["mode", mode] => {
             let config = read()?;
             guard::Force::parse(mode).with_context(|| format!("unknown mode: {mode} (auto, encrypted, local)"))?;
