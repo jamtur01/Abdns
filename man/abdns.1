@@ -53,7 +53,7 @@ Terminal input is hidden on macOS and Linux. Requests a reload when the service 
 .TP
 .BR install " / " uninstall
 Install and start, or stop and remove, abdnsd as a launchd or systemd service
-(macOS and Linux, as root). \fBuninstall\fR also restores the network DNS.
+(macOS and Linux, as root). \fBuninstall\fR also restores the network DNS. On macOS it preserves DNS changes made after Abdns took over.
 .TP
 .BR completions " " bash | zsh | fish
 Print a shell completion script.

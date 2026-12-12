@@ -189,35 +189,70 @@ fn write_dns(service: &str, servers: &[String]) -> bool {
     command.status().is_ok_and(|s| s.success())
 }
 
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(untagged)]
+enum SavedDns {
+    Owned { previous: Vec<String>, applied: Vec<String> },
+    // Les anciens journaux ne contiennent que le réglage précédent.
+    Legacy(Vec<String>),
+}
+
+impl SavedDns {
+    fn settings<'a>(&'a self, configured: &'a [String]) -> (&'a [String], &'a [String]) {
+        match self {
+            Self::Owned { previous, applied } => (previous, applied),
+            Self::Legacy(previous) => (previous, configured),
+        }
+    }
+
+    fn restore(
+        &self,
+        service: &str,
+        configured: &[String],
+        current: Result<Vec<String>>,
+        write: impl FnOnce(&[String]) -> bool,
+    ) -> Result<()> {
+        let current = current?;
+        let (previous, applied) = self.settings(configured);
+        if current == applied {
+            ensure!(write(previous), "cannot restore DNS for {service}");
+        } else {
+            logbook::log(&format!("preserving changed DNS settings for {service}"));
+        }
+        Ok(())
+    }
+}
+
 /// Rétablit les réglages manuels précédents des services que le relais cesse de gérer.
 pub fn set_system_dns(config: &Config, relay: bool) -> Result<()> {
     let _write = DNS_WRITE.try_lock().map_err(|_| anyhow::anyhow!("system DNS is already being updated"))?;
-    let mut journal = DnsJournal::<Vec<String>>::load(Path::new(DNS_JOURNAL))?;
+    let mut journal = DnsJournal::<SavedDns>::load(Path::new(DNS_JOURNAL))?;
     if !relay && journal.entries.is_empty() {
         return Ok(());
     }
-    let known = output("/usr/sbin/networksetup", &["-listallnetworkservices"]).context("networksetup")?;
-    let is_known = |service: &str| known.lines().any(|l| l.trim_start_matches('*') == service);
+    let mut ips: Vec<_> = config.listen.iter().map(|a| a.ip().to_string()).collect();
+    ips.dedup();
     let mut failures = Vec::new();
     let before = journal.entries.len();
-    journal.entries.retain(|service, previous| {
+    journal.entries.retain(|service, saved| {
         if relay && config.network_services.contains(service) {
             return true;
         }
-        if !is_known(service) || write_dns(service, previous) {
-            return false;
+        if let Err(error) = saved.restore(service, &ips, manual_dns(service), |previous| write_dns(service, previous)) {
+            failures.push(format!("{error:#}"));
+            return true;
         }
-        failures.push(service.clone());
-        true
+        false
     });
     if journal.entries.len() != before {
         journal.save()?;
     }
     if relay {
-        let mut ips: Vec<_> = config.listen.iter().map(|a| a.ip().to_string()).collect();
-        ips.dedup();
-        for service in config.network_services.iter().filter(|s| is_known(s)) {
-            if let Err(error) = take_over_dns(service, &ips, &mut journal) {
+        let known = output("/usr/sbin/networksetup", &["-listallnetworkservices"]).context("networksetup")?;
+        for service in &config.network_services {
+            if known.lines().any(|l| l.trim_start_matches('*') == service)
+                && let Err(error) = take_over_dns(service, &ips, &mut journal)
+            {
                 failures.push(format!("{error:#}"));
             }
         }
@@ -226,24 +261,45 @@ pub fn set_system_dns(config: &Config, relay: bool) -> Result<()> {
     Ok(())
 }
 
-fn take_over_dns(service: &str, ips: &[String], journal: &mut DnsJournal<Vec<String>>) -> Result<()> {
-    let current = manual_dns(service)?;
+fn take_over_dns(service: &str, ips: &[String], journal: &mut DnsJournal<SavedDns>) -> Result<()> {
+    let mut current = manual_dns(service)?;
+    if let Some(saved) = journal.entries.get(service) {
+        let (previous, applied) = saved.settings(ips);
+        if current != applied {
+            logbook::log(&format!("preserving changed DNS settings for {service}"));
+            return Ok(());
+        }
+        if current == ips {
+            if matches!(saved, SavedDns::Legacy(_)) {
+                journal.entries.insert(service.to_owned(), SavedDns::Owned { previous: previous.to_vec(), applied: ips.to_vec() });
+                journal.save()?;
+            }
+            return Ok(());
+        }
+        // Un redémarrage change les adresses d'écoute : rendre l'ancien réglage
+        // avant de journaliser la nouvelle prise en charge.
+        ensure!(write_dns(service, previous), "cannot restore DNS for {service}");
+        journal.entries.remove(service);
+        journal.save()?;
+        current = manual_dns(service)?;
+    }
     if current == ips {
         return Ok(());
     }
-    if !journal.entries.contains_key(service) {
-        journal.entries.insert(service.to_owned(), current.clone());
-        if let Err(error) = journal.save() {
-            journal.entries.remove(service);
-            return Err(error);
-        }
+    journal.entries.insert(service.to_owned(), SavedDns::Owned { previous: current, applied: ips.to_vec() });
+    if let Err(error) = journal.save() {
+        journal.entries.remove(service);
+        return Err(error);
     }
     if write_dns(service, ips) {
         return Ok(());
     }
-    if !write_dns(service, &current) {
-        logbook::log(&format!("cannot roll back DNS settings for {service}"));
-    }
+    let saved = &journal.entries[service];
+    saved
+        .restore(service, ips, manual_dns(service), |previous| write_dns(service, previous))
+        .with_context(|| format!("cannot roll back failed DNS takeover for {service}"))?;
+    journal.entries.remove(service);
+    journal.save()?;
     anyhow::bail!("cannot set DNS for {service}")
 }
 
@@ -423,6 +479,37 @@ resolver #1
         assert_eq!(parse_manual_dns("There aren't any DNS Servers set on Wi-Fi.\n"), Some(Vec::new()));
         assert_eq!(parse_manual_dns("192.0.2.4\nfe80::1%en0\n"), Some(vec!["192.0.2.4".to_owned(), "fe80::1%en0".to_owned()]),);
         assert!(parse_manual_dns("networksetup error").is_none());
+    }
+
+    #[test]
+    fn restores_only_settings_still_owned_by_abdns() {
+        let previous = vec!["192.0.2.4".to_owned()];
+        let applied = vec!["127.0.0.1".to_owned(), "::1".to_owned()];
+        let saved = SavedDns::Owned { previous: previous.clone(), applied: applied.clone() };
+        let changed_config = vec!["127.0.0.2".to_owned()];
+        let mut written = None;
+        saved
+            .restore("Wi-Fi", &changed_config, Ok(applied.clone()), |servers| {
+                written = Some(servers.to_vec());
+                true
+            })
+            .unwrap();
+        assert_eq!(written.as_ref(), Some(&previous));
+        for current in [Vec::new(), previous.clone(), vec![applied[1].clone(), applied[0].clone()]] {
+            saved.restore("Wi-Fi", &applied, Ok(current), |_| panic!("overwrote a manual change")).unwrap();
+        }
+        assert!(saved.restore("Wi-Fi", &applied, Err(anyhow::anyhow!("unreadable")), |_| panic!("wrote without reading")).is_err());
+        assert!(saved.restore("Wi-Fi", &applied, Ok(applied.clone()), |_| false).is_err());
+
+        let legacy: SavedDns = serde_json::from_str("[]").unwrap();
+        let mut restored_dhcp = false;
+        legacy
+            .restore("Wi-Fi", &applied, Ok(applied.clone()), |servers| {
+                restored_dhcp = servers.is_empty();
+                true
+            })
+            .unwrap();
+        assert!(restored_dhcp);
     }
 
     #[test]

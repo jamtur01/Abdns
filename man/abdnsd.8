@@ -33,7 +33,7 @@ On macOS and Linux, periodic DoH health checks pause when there is no default ro
 and resume as soon as the daemon detects a route.
 .PP
 The configuration is checked approximately every five seconds. An orderly shutdown
-restores the DNS settings the daemon changed. A sudden exit can leave system DNS pointing at
+restores the DNS settings the daemon changed. On macOS it restores a network service only while its manual DNS list matches the addresses Abdns applied. An unreadable setting is left untouched and reported for retry. For a journal from an older version, the configured listener addresses are used for this comparison. A sudden exit can leave system DNS pointing at
 the relay until it restarts or DNS is reset.
 .SH OPTIONS
 .TP
